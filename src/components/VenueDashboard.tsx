@@ -1,16 +1,18 @@
 import React, { memo, useEffect, useMemo, useState } from 'react';
 import { ChevronRight, Clock, Plus } from 'lucide-react';
-import { AnimatePresence, motion } from 'motion/react';
+import { motion } from 'motion/react';
 import { VENUES } from '../constants';
 import type { Booking } from '../types';
 import {
   compareBookingsForDisplay,
   formatDateWithWeekday,
   getBookingStyle,
+  getBookingType,
   getCurrentTimeStr,
-  getTodayStr,
+  formatDateStr,
   getVenueStyle,
   isChurchWideBooking,
+  isChurchWideBookingType,
   timeToMinutes,
 } from '../utils/bookingUtils';
 
@@ -18,6 +20,7 @@ interface VenueDashboardProps {
   bookings: Booking[];
   orderedVenues?: string[];
   isInitialLoading: boolean;
+  isDataUnavailable?: boolean;
   onQuickBook: (venue: string) => void;
   onEditBooking: (booking: Booking) => void;
   onCopyBooking: (booking: Booking) => void;
@@ -39,6 +42,7 @@ const VenueDashboard = memo(function VenueDashboard({
   bookings,
   orderedVenues,
   isInitialLoading,
+  isDataUnavailable = false,
   onQuickBook,
   onEditBooking,
 }: VenueDashboardProps) {
@@ -50,40 +54,50 @@ const VenueDashboard = memo(function VenueDashboard({
     return () => window.clearInterval(id);
   }, []);
 
-  const todayStr = getTodayStr();
+  const todayStr = formatDateStr(now);
   const currentTimeStr = getCurrentTimeStr(now);
   const currentMinutes = now.getHours() * 60 + now.getMinutes();
 
   const { todayChurchWide, busySchedules, freeSchedules } = useMemo(() => {
-    const todayWide = bookings
-      .filter((b) => b.date === todayStr && isChurchWideBooking(b))
-      .sort(compareBookingsForDisplay);
+    const todayWide: Booking[] = [];
+    const activeByVenue = new Map<string, Booking>();
+    const nextByVenue = new Map<string, Booking>();
+    let activeWide: Booking | undefined;
+    let nextWide: Booking | undefined;
 
-    const activeChurchWideNow =
-      todayWide.find((b) => b.startTime <= currentTimeStr && b.endTime > currentTimeStr) || null;
-
-    const busy: Array<{ venue: string; index: number; active: Booking; next: Booking | null }> = [];
-    const free: Array<{ venue: string; index: number; next: Booking | null }> = [];
-
-    (orderedVenues ?? VENUES).forEach((venue, index) => {
-      let active: Booking | null = activeChurchWideNow;
-      let next: Booking | null = null;
-
-      for (const b of bookings) {
-        if (isChurchWideBooking(b)) continue;
-        if (b.venue !== venue) continue;
-
-        if (b.date === todayStr && b.startTime <= currentTimeStr && b.endTime > currentTimeStr) {
-          if (!active) active = b;
-          continue;
+    // Church-wide reservations occupy every room. Build the two lookup maps in one pass.
+    for (const booking of bookings) {
+      if (booking.date < todayStr) continue;
+      const today = booking.date === todayStr;
+      const wide = isChurchWideBooking(booking);
+      if (today && isChurchWideBookingType(getBookingType(booking))) todayWide.push(booking);
+      if (today && booking.endTime <= currentTimeStr) continue;
+      if (today && booking.startTime <= currentTimeStr) {
+        if (wide) {
+          if (!activeWide || compareBookingsForDisplay(booking, activeWide) < 0) activeWide = booking;
+        } else if (!activeByVenue.has(booking.venue)) {
+          activeByVenue.set(booking.venue, booking);
         }
-        if (b.date > todayStr || (b.date === todayStr && b.startTime > currentTimeStr)) {
-          if (!next || compareBookingsForDisplay(b, next) < 0) {
-            next = b;
-          }
+      } else if (wide) {
+        if (!nextWide || compareBookingsForDisplay(booking, nextWide) < 0) nextWide = booking;
+      } else {
+        const existing = nextByVenue.get(booking.venue);
+        if (!existing || compareBookingsForDisplay(booking, existing) < 0) {
+          nextByVenue.set(booking.venue, booking);
         }
       }
+    }
+    todayWide.sort(compareBookingsForDisplay);
 
+    const busy: Array<{ venue: string; index: number; active: Booking; next?: Booking }> = [];
+    const free: Array<{ venue: string; index: number; next?: Booking }> = [];
+
+    (orderedVenues ?? VENUES).forEach((venue, index) => {
+      const active = activeWide ?? activeByVenue.get(venue);
+      const nextRoomBooking = nextByVenue.get(venue);
+      const next = nextWide && (!nextRoomBooking || compareBookingsForDisplay(nextWide, nextRoomBooking) <= 0)
+        ? nextWide
+        : nextRoomBooking;
       if (active) {
         busy.push({ venue, index, active, next });
       } else {
@@ -126,10 +140,9 @@ const VenueDashboard = memo(function VenueDashboard({
                     key={b.id}
                     type="button"
                     onClick={() => onEditBooking(b)}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#FDF1F1] border border-[#EFC2C2] hover:bg-[#FCE4E4] text-[#9A2B2B] text-xs font-semibold transition cursor-pointer"
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-xs font-semibold transition-colors cursor-pointer ${getBookingStyle(b).card}`}
                   >
-                    <span className="w-1.5 h-1.5 rounded-full bg-[#C43E3E] shrink-0" />
-                    <span>全教會</span>
+                    <span>{isChurchWideBooking(b) ? '全教會' : '全教會活動（不封鎖場地）'}</span>
                     <span className="tabular-nums font-bold">
                       {b.startTime}–{b.endTime}
                     </span>
@@ -150,7 +163,7 @@ const VenueDashboard = memo(function VenueDashboard({
           </div>
 
           {/* Sliding Spring Filter Switcher */}
-          <div className="grid grid-cols-3 sm:inline-flex items-center gap-1 bg-[#F3EFE8] p-1 rounded-xl w-full sm:w-auto">
+          {!isInitialLoading && !isDataUnavailable && <div className="grid grid-cols-3 sm:inline-flex items-center gap-1 bg-[#F3EFE8] p-1 rounded-xl w-full sm:w-auto">
             {(
               [
                 { id: 'all', label: `全部 ${VENUES.length}`, activeText: 'text-[#1E1B18]', dot: null },
@@ -164,6 +177,7 @@ const VenueDashboard = memo(function VenueDashboard({
                   key={tab.id}
                   type="button"
                   onClick={() => setStatusFilter(tab.id)}
+                  aria-pressed={isActive}
                   className={`relative px-3 py-2 sm:py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer tabular-nums inline-flex items-center justify-center gap-1.5 ${
                     isActive ? tab.activeText : 'text-[#6E665C] hover:text-[#1E1B18]'
                   }`}
@@ -182,36 +196,32 @@ const VenueDashboard = memo(function VenueDashboard({
                 </button>
               );
             })}
-          </div>
+          </div>}
         </div>
       </div>
 
       {/* Loading Skeleton */}
-      {isInitialLoading ? (
+      {isDataUnavailable ? (
+        <p className="rounded-2xl border border-[#E8E1D6] bg-white p-5 text-sm text-[#5C554C]">
+          無法取得場地狀態。請連線後重新整理。
+        </p>
+      ) : isInitialLoading ? (
         <div className="space-y-3">
           {Array.from({ length: 4 }).map((_, i) => (
             <div
               key={i}
-              className="h-20 bg-white rounded-2xl border border-[#E8E1D6] animate-pulse"
+              className="h-20 bg-white rounded-2xl border border-[#E8E1D6] motion-safe:animate-pulse"
             />
           ))}
         </div>
       ) : (
-        <AnimatePresence mode="wait" initial={false}>
-          <motion.div
-            key={statusFilter}
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -4 }}
-            transition={{ duration: 0.16, ease: 'easeOut' }}
-            className="space-y-6"
-          >
+          <div className="space-y-6">
             {/* SECTION 1: Currently Occupied Rooms (Clean Flat Cards, Zero Nested Clutter) */}
             {showBusySection && (
               <section className="space-y-2.5">
                 <div className="flex items-center justify-between px-1">
                   <div className="flex items-center gap-2">
-                    <span className="w-2 h-2 rounded-full bg-[#C86D2D] animate-pulse" />
+                    <span className="w-2 h-2 rounded-full bg-[#C86D2D] motion-safe:animate-pulse" />
                     <h3 className="text-xs font-bold uppercase tracking-wider text-[#6E665C]">
                       使用中 · {busySchedules.length} 間
                     </h3>
@@ -240,7 +250,8 @@ const VenueDashboard = memo(function VenueDashboard({
                           : 0;
 
                       return (
-                        <motion.div
+                        <motion.button
+                          type="button"
                           key={venue}
                           initial={{ opacity: 0, y: 6 }}
                           animate={{ opacity: 1, y: 0 }}
@@ -248,19 +259,11 @@ const VenueDashboard = memo(function VenueDashboard({
                           whileHover={{ y: -1 }}
                           whileTap={{ scale: 0.99 }}
                           onClick={() => onEditBooking(active)}
-                          role="button"
-                          tabIndex={0}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              onEditBooking(active);
-                            }
-                          }}
-                          className="bg-white rounded-2xl border border-[#E8E1D6] hover:border-[#D7C7B2] p-4 shadow-[0_2px_10px_rgba(30,27,24,0.03)] transition cursor-pointer overflow-hidden flex flex-col gap-2.5"
+                          className="text-left bg-white rounded-2xl border border-[#E8E1D6] hover:border-[#D7C7B2] p-4 shadow-[0_2px_10px_rgba(30,27,24,0.03)] transition cursor-pointer overflow-hidden flex flex-col gap-2.5"
                         >
                           {/* Row 1: Venue Name + Live Time & Remaining */}
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 min-w-0">
+                          <span className="flex items-center justify-between gap-2">
+                            <span className="flex items-center gap-2 min-w-0">
                               <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${venueStyle.dot}`} />
                               <span className="font-bold text-base text-[#1E1B18] truncate">
                                 {venue}
@@ -270,9 +273,9 @@ const VenueDashboard = memo(function VenueDashboard({
                                   全教會時段
                                 </span>
                               )}
-                            </div>
+                            </span>
 
-                            <div className="flex items-center gap-2 shrink-0">
+                            <span className="flex items-center gap-2 shrink-0">
                               <span className="text-xs font-bold tabular-nums text-[#1E1B18] inline-flex items-center gap-1">
                                 <Clock size={12} className="text-[#9A9085]" />
                                 {active.startTime}–{active.endTime}
@@ -280,34 +283,34 @@ const VenueDashboard = memo(function VenueDashboard({
                               <span className="px-2 py-0.5 rounded-full bg-[#FFF5EB] text-[#9A4916] text-[10px] font-semibold tabular-nums">
                                 {formatRemainingTime(active.endTime, currentMinutes)}
                               </span>
-                            </div>
-                          </div>
+                            </span>
+                          </span>
 
                           {/* Row 2: Borrower & Purpose on One Calm Line */}
-                          <div className="flex items-center justify-between gap-2 text-sm text-[#5C554C]">
-                            <p className="truncate">
+                          <span className="flex items-center justify-between gap-2 text-sm text-[#5C554C]">
+                            <span className="truncate">
                               <span className="font-semibold text-[#2E2924]">{active.borrower}</span>
                               <span className="mx-2 text-[#D2C9BC]">·</span>
                               <span>{active.purpose}</span>
-                            </p>
+                            </span>
                             <ChevronRight size={15} className="text-[#C2B7A9] shrink-0" />
-                          </div>
+                          </span>
 
                           {/* Hairline Progress Bar */}
-                          <div className="h-1 w-full rounded-full bg-[#F1ECE4] overflow-hidden">
-                            <div
-                              className={`h-full rounded-full transition-all duration-500 ${bookingStyle.bar}`}
-                              style={{ width: `${progressPct}%` }}
+                          <span aria-hidden="true" className="block h-1 w-full rounded-full bg-[#F1ECE4] overflow-hidden">
+                            <span
+                              className={`block h-full rounded-full origin-left motion-safe:transition-transform motion-safe:duration-500 ${bookingStyle.bar}`}
+                              style={{ transform: `scaleX(${progressPct / 100})` }}
                             />
-                          </div>
+                          </span>
 
                           {/* Optional Quiet Next Line (only if today has another booking in this room) */}
                           {next && next.date === todayStr && (
-                            <p className="text-[11px] text-[#8A8177] truncate">
-                              今日稍後 <span className="tabular-nums font-semibold text-[#5C554C]">{next.startTime}–{next.endTime}</span> · {next.borrower}
-                            </p>
+                            <span className="text-[11px] text-[#8A8177] truncate">
+                              {isChurchWideBooking(next) ? '今日稍後全教會時段' : '今日稍後'} <span className="tabular-nums font-semibold text-[#5C554C]">{next.startTime}–{next.endTime}</span> · {next.borrower}
+                            </span>
                           )}
-                        </motion.div>
+                        </motion.button>
                       );
                     })}
                   </div>
@@ -367,7 +370,7 @@ const VenueDashboard = memo(function VenueDashboard({
                                   {next.startTime}
                                 </span>
                                 <span className="mx-1.5 text-[#D2C9BC]">·</span>
-                                <span>{next.borrower}</span>
+                                <span>{isChurchWideBooking(next) ? '全教會時段' : next.borrower}</span>
                               </button>
                             ) : (
                               <p className="mt-1 text-xs text-[#A89F95] pl-4">
@@ -381,6 +384,7 @@ const VenueDashboard = memo(function VenueDashboard({
                             type="button"
                             whileTap={{ scale: 0.94 }}
                             onClick={() => onQuickBook(venue)}
+                            aria-label={`借用${venue}`}
                             className="shrink-0 inline-flex items-center gap-1 px-3 h-8 rounded-xl bg-[#FAF8F4] hover:bg-[#FFF3E3] border border-[#E6DFD3] hover:border-[#E5BF92] text-xs font-semibold text-[#5C554C] hover:text-[#B85A1F] transition cursor-pointer"
                           >
                             <Plus size={13} />
@@ -393,8 +397,7 @@ const VenueDashboard = memo(function VenueDashboard({
                 )}
               </section>
             )}
-          </motion.div>
-        </AnimatePresence>
+          </div>
       )}
     </div>
   );

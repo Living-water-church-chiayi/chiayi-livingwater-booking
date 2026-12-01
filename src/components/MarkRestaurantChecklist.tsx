@@ -68,7 +68,7 @@ export default function MarkRestaurantChecklist({
     <motion.dialog
       ref={dialogRef}
       aria-labelledby={titleId}
-      aria-describedby={`${statusId} ${introId}`}
+      aria-describedby={bookingMessage ? `${statusId} ${introId}` : introId}
       initial={{ opacity: 0, y: 36, scale: 0.97 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
       transition={{ type: 'spring', stiffness: 380, damping: 32 }}
@@ -165,18 +165,20 @@ export default function MarkRestaurantChecklist({
         </div>
       </div>
 
-      <footer className="pb-safe flex shrink-0 items-center justify-between gap-2 border-t border-[#EFEAE1] bg-(--surface-canvas) px-4 pt-3 sm:px-6 sm:py-3.5">
-        <p id={statusId} className="flex min-w-0 items-center gap-2 text-sm font-semibold text-[#1F5E48]">
-          <CheckCircle2 size={15} className="shrink-0" aria-hidden="true" />
-          {bookingMessage}
-        </p>
+      <footer className="pb-safe flex shrink-0 items-center justify-end gap-2 border-t border-[#EFEAE1] bg-(--surface-canvas) px-4 pt-3 sm:px-6 sm:py-3.5">
+        {bookingMessage && (
+          <p id={statusId} className="mr-auto flex min-w-0 items-center gap-2 text-sm font-semibold text-[#1F5E48]">
+            <CheckCircle2 size={15} className="shrink-0" aria-hidden="true" />
+            {bookingMessage}
+          </p>
+        )}
         <button
           type="button"
           onClick={close}
           className="group shrink-0 cursor-pointer rounded-xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--brand-accent)"
         >
           <span className="flex min-h-11 items-center rounded-xl bg-(--brand-accent) px-5 text-sm font-semibold text-white shadow-xs group-hover:bg-[#9E4B18] group-active:bg-[#9E4B18] motion-safe:transition-transform motion-safe:duration-100 motion-safe:group-active:translate-y-px">
-            我知道了
+            {bookingMessage ? '我知道了' : '返回預約'}
           </span>
         </button>
       </footer>

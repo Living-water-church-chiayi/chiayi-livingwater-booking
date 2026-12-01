@@ -1,4 +1,5 @@
 import React from 'react';
+import { BOOKINGS_CACHE_KEY } from '../constants';
 import { RefreshCw, Trash2 } from 'lucide-react';
 
 interface ErrorBoundaryState {
@@ -32,15 +33,17 @@ export class ErrorBoundary extends React.Component<
 
   handleClearCacheAndReload = () => {
     try {
-      window.localStorage.removeItem('chiayi-livingwater-bookings-cache-v2');
-      window.sessionStorage.clear();
+      window.localStorage.removeItem(BOOKINGS_CACHE_KEY);
     } catch {
       // Ignore storage access errors in private browsing
     }
     if (typeof window.caches !== 'undefined') {
       window.caches
         .keys()
-        .then((keys) => Promise.all(keys.map((key) => window.caches.delete(key))))
+        .then((keys) => Promise.all(
+          keys.filter((key) => key === 'chiayi-livingwater-pwa-v1' || key.startsWith('chiayi-livingwater-booking:'))
+            .map((key) => window.caches.delete(key))
+        ))
         .catch(() => undefined)
         .finally(() => window.location.reload());
       return;
@@ -64,7 +67,7 @@ export class ErrorBoundary extends React.Component<
               畫面暫時發生異常
             </h1>
             <p className="text-sm text-[#57534E] leading-relaxed">
-              預約資料仍安全保存在雲端。請點擊下方按鈕重新整理即可恢復正常。
+              請先重新載入。若仍出現這個畫面，可清除這台裝置的場地借用暫存後再試。
             </p>
           </div>
           <div className="flex flex-col gap-2.5 pt-2">

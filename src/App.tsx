@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Calendar as CalendarIcon,
@@ -80,89 +80,12 @@ import {
   timeToMinutes,
 } from './utils/bookingUtils';
 
-const WRITE_TIMEOUT_MS = 12_000;
-
-function withWriteTimeout<T>(promise: Promise<T>, timeoutMs = WRITE_TIMEOUT_MS): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const id = window.setTimeout(() => reject(new Error('WRITE_TIMEOUT')), timeoutMs);
-    promise.then(
-      (val) => {
-        window.clearTimeout(id);
-        resolve(val);
-      },
-      (err) => {
-        window.clearTimeout(id);
-        reject(err);
-      }
-    );
-  });
-}
-
-// --- Error Boundary ---
-interface ErrorBoundaryProps {
-  children: ReactNode;
-}
-interface ErrorBoundaryState {
-  hasError: boolean;
-  error: Error | null;
-}
-
-class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundaryState> {
-  constructor(props: ErrorBoundaryProps) {
-    super(props);
-    this.state = { hasError: false, error: null };
-  }
-
-  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
-    return { hasError: true, error };
-  }
-
-  componentDidCatch(error: Error, errorInfo: ErrorInfo) {
-    console.error('Uncaught error:', error, errorInfo);
-  }
-
-  render() {
-    if (this.state.hasError) {
-      let errorMessage = '發生了預期外的錯誤。';
-      try {
-        if (this.state.error?.message) {
-          const parsed = JSON.parse(this.state.error.message);
-          if (parsed.error) errorMessage = `資料庫錯誤：${parsed.error}`;
-        }
-      } catch {
-        errorMessage = this.state.error?.message || errorMessage;
-      }
-
-      return (
-        <div className="min-h-screen flex items-center justify-center p-4 bg-[#FAF8F4]">
-          <div className="bg-white p-8 rounded-3xl shadow-xl border border-[#EAE3D8] max-w-md w-full text-center">
-            <div className="w-14 h-14 bg-[#FDF1F1] text-[#C43E3E] rounded-2xl flex items-center justify-center mx-auto mb-4">
-              <AlertCircle size={28} />
-            </div>
-            <h2 className="text-xl font-bold text-[#1E1B18] mb-2">畫面暫時無法載入</h2>
-            <p className="text-sm text-[#6E665C] mb-6">{errorMessage}</p>
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="w-full py-3 bg-[#B85A1F] text-white rounded-xl font-bold hover:bg-[#9E4B18] transition cursor-pointer"
-            >
-              重新整理頁面
-            </button>
-          </div>
-        </div>
-      );
-    }
-
-    return this.props.children;
-  }
-}
+import { withWriteTimeout, writeErrorMessage } from './utils/cloudWrite';
 
 export default function App() {
   return (
     <MotionConfig reducedMotion="user">
-      <ErrorBoundary>
-        <AppContent />
-      </ErrorBoundary>
+      <AppContent />
     </MotionConfig>
   );
 }
@@ -170,7 +93,7 @@ export default function App() {
 const ALL_VENUES_LIST: string[] = [...VENUES];
 
 function AppContent() {
-  const { bookings, syncStatus, lastSyncedAt, refreshNow, fetchFreshBookings } = useBookingsSync();
+  const { bookings, syncStatus, lastSyncedAt, hasHydratedCache, refreshNow, fetchFreshBookings } = useBookingsSync();
 
   const [isAdminAuthenticated, setIsAdminAuthenticated] = useState<boolean>(() => {
     try {
@@ -190,34 +113,32 @@ function AppContent() {
   const [searchQuery, setSearchQuery] = useState('');
   const orderedVenues = useMemo(() => getVenuesSortedByPopularity(bookings), [bookings]);
 
-  // Auto-rollover selected date to the new "today" when an installed PWA stays open overnight
+  // A reception display may stay open through midnight without a visibility event.
   useEffect(() => {
+    let timer: number;
     const checkDateRollover = () => {
-      if (document.visibilityState === 'hidden') return;
-      const nowToday = getTodayStr();
-      if (nowToday !== lastKnownTodayRef.current) {
-        const prevToday = lastKnownTodayRef.current;
-        lastKnownTodayRef.current = nowToday;
-        setSelectedDateStr((prev) => (prev === prevToday ? nowToday : prev));
-        setCurrentDate((prev) => {
-          const prevDateObj = parseDateStr(prevToday);
-          if (
-            prev.getFullYear() === prevDateObj.getFullYear() &&
-            prev.getMonth() === prevDateObj.getMonth()
-          ) {
-            return new Date();
-          }
-          return prev;
-        });
+      window.clearTimeout(timer);
+      const now = new Date();
+      const today = getTodayStr();
+      if (today !== lastKnownTodayRef.current) {
+        if (selectedDateStr === lastKnownTodayRef.current) {
+          setSelectedDateStr(today);
+          setCurrentDate(now);
+        }
+        lastKnownTodayRef.current = today;
       }
+      const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+      timer = window.setTimeout(checkDateRollover, midnight.getTime() - now.getTime() + 50);
     };
+    checkDateRollover();
     document.addEventListener('visibilitychange', checkDateRollover);
     window.addEventListener('pageshow', checkDateRollover);
     return () => {
+      window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', checkDateRollover);
       window.removeEventListener('pageshow', checkDateRollover);
     };
-  }, []);
+  }, [selectedDateStr]);
 
   // Modal & Form State
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -569,14 +490,14 @@ function AppContent() {
       for (let i = 0; i < docs.length; i += batchSize) {
         const batch = writeBatch(db);
         docs.slice(i, i + batchSize).forEach((d) => batch.delete(d.ref));
-        await withWriteTimeout(batch.commit(), 15000);
+        await withWriteTimeout(() => batch.commit(), { timeoutMs: 15_000 });
       }
 
       setClearAllOpen(false);
       showToast(`已清空 ${docs.length} 筆預約`);
     } catch (error) {
       console.error(error);
-      showToast('清空失敗，請稍後再試！', 'error');
+      showToast(writeErrorMessage(error, '部分異動仍在等候雲端確認，請稍候查看剩餘預約。', '清空失敗，請重新整理後確認剩餘預約。'), 'error');
     } finally {
       setIsClearing(false);
     }
@@ -648,27 +569,33 @@ function AppContent() {
         }
 
         const { id: _id, groupId: _groupId, ...data } = clipboardBooking;
+        const notifyPasted = () => {
+          const bookingMessage = `已貼上預約至 ${dateStr}`;
+          if (bookingType === 'standard' && data.venue === MARK_RESTAURANT_VENUE) {
+            openRestaurantChecklist(bookingMessage, returnFocus);
+          } else {
+            showToast(bookingMessage);
+          }
+        };
         await withWriteTimeout(
-          addDoc(collection(db, 'bookings'), {
+          () => addDoc(collection(db, 'bookings'), {
             ...data,
             borrower: data.borrower.trim(),
             purpose: data.purpose.trim(),
             date: dateStr,
             groupId: null,
+            repeat: 'none',
+            repeatUntil: dateStr,
+            repeatForever: false,
             uid: isAdminAuthenticated ? 'admin-password' : 'anonymous',
             authorName: isAdminAuthenticated ? '管理員' : '訪客',
             createdAt: serverTimestamp(),
-          })
+          }),
+          { onLateSuccess: notifyPasted },
         );
-        const bookingMessage = `已貼上預約至 ${dateStr}`;
-        if (bookingType === 'standard' && data.venue === MARK_RESTAURANT_VENUE) {
-          openRestaurantChecklist(bookingMessage, returnFocus);
-        } else {
-          showToast(bookingMessage);
-        }
+        notifyPasted();
       } catch (error) {
-        const isTimeout = error instanceof Error && error.message === 'WRITE_TIMEOUT';
-        showToast(isTimeout ? '網路訊號不穩，貼上逾時，請再試一次！' : '貼上失敗，請確認網路後再試！', 'error');
+        showToast(writeErrorMessage(error, '貼上結果尚待雲端確認，請稍候查看目標日期。', '貼上失敗，請確認網路後再試！'), 'error');
         try {
           handleFirestoreError(error, OperationType.CREATE, 'bookings');
         } catch {
@@ -841,28 +768,30 @@ function AppContent() {
         batch.set(newDocRef, data);
       });
 
-      await withWriteTimeout(batch.commit());
-
-      const bookingMessage = newBookingsData.length > 0
-        ? `已儲存並建立共 ${newBookingsData.length + 1} 筆預約！`
-        : editingId ? '已更新預約內容' : '新增預約成功！';
-      if (
-        cleanFormData.bookingType === 'standard' &&
-        cleanFormData.venue === MARK_RESTAURANT_VENUE &&
-        originalBooking?.venue !== MARK_RESTAURANT_VENUE
-      ) {
-        openRestaurantChecklist(bookingMessage, returnFocus);
-      } else {
-        showToast(bookingMessage);
-      }
+      const notifySaved = () => {
+        const bookingMessage = newBookingsData.length > 0
+          ? `已儲存並建立共 ${newBookingsData.length + 1} 筆預約！`
+          : editingId ? '已更新預約內容' : '新增預約成功！';
+        if (
+          cleanFormData.bookingType === 'standard' &&
+          cleanFormData.venue === MARK_RESTAURANT_VENUE &&
+          originalBooking?.venue !== MARK_RESTAURANT_VENUE
+        ) {
+          openRestaurantChecklist(bookingMessage, returnFocus);
+        } else {
+          showToast(bookingMessage);
+        }
+      };
+      await withWriteTimeout(() => batch.commit(), { onLateSuccess: notifySaved });
+      handleSelectDate(cleanFormData.date);
+      notifySaved();
 
       setIsModalOpen(false);
       setEditingId(null);
       setSeriesConfirmModal({ isOpen: false, action: null, booking: null });
     } catch (error) {
-      const isTimeout = error instanceof Error && error.message === 'WRITE_TIMEOUT';
       showToast(
-        isTimeout ? '網路訊號不穩，儲存逾時，請確認網路後再試！' : '儲存失敗，請確認網路連線後再試！',
+        writeErrorMessage(error, '儲存結果尚待雲端確認，請稍候查看預約日期。', '儲存失敗，請確認網路連線後再試！'),
         'error'
       );
       try {
@@ -1018,10 +947,10 @@ function AppContent() {
         for (let i = 0; i < futureBookings.length; i += batchSize) {
           const batch = writeBatch(db);
           futureBookings.slice(i, i + batchSize).forEach((b) => batch.delete(doc(db, 'bookings', b.id)));
-          await withWriteTimeout(batch.commit());
+          await withWriteTimeout(() => batch.commit());
         }
       } else {
-        await withWriteTimeout(deleteDoc(doc(db, 'bookings', booking.id)));
+        await withWriteTimeout(() => deleteDoc(doc(db, 'bookings', booking.id)));
       }
       setIsModalOpen(false);
       setEditingId(null);
@@ -1029,8 +958,7 @@ function AppContent() {
       setSeriesConfirmModal({ isOpen: false, action: null, booking: null });
       showToast(`已刪除預約（刪除者：${trimmedName}）`);
     } catch (error) {
-      const isTimeout = error instanceof Error && error.message === 'WRITE_TIMEOUT';
-      showToast(isTimeout ? '網路訊號不穩，刪除逾時，請再試一次！' : '刪除失敗，請稍後再試！', 'error');
+      showToast(writeErrorMessage(error, '刪除結果尚待雲端確認，請稍候查看預約。', '刪除失敗，請稍後再試！'), 'error');
       try {
         handleFirestoreError(error, OperationType.DELETE, `bookings/${booking.id}`);
       } catch {
@@ -1076,8 +1004,13 @@ function AppContent() {
     );
   }, []);
 
-  const handleContextMenuDate = useCallback((event: React.MouseEvent<HTMLDivElement>, dateStr: string) => {
+  const handleContextMenuDate = useCallback((event: React.MouseEvent<HTMLElement>, dateStr: string) => {
     event.preventDefault();
+    const today = getTodayStr();
+    if (dateStr < today || (dateStr === today && getCurrentTimeStr() >= LATEST_START_TIME)) {
+      handleSelectDate(dateStr);
+      return;
+    }
     setSelectedDateStr(dateStr);
     const menuWidth = 220;
     const menuHeight = 132;
@@ -1086,22 +1019,15 @@ function AppContent() {
       x: Math.max(12, Math.min(event.clientX, window.innerWidth - menuWidth - 12)),
       y: Math.max(12, Math.min(event.clientY, window.innerHeight - menuHeight - 12)),
     });
-  }, []);
+  }, [handleSelectDate]);
 
   // Desktop keyboard calendar navigation
   useEffect(() => {
     if (activeTab !== 'calendar' || anyModalOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (event.target !== document.body && event.target !== mainRef.current) return;
+      if (calendarContextMenu) return;
 
       let nextStr: string | null = null;
       if (event.key === 'ArrowLeft') nextStr = addDaysToDateStr(selectedDateStr, -1);
@@ -1121,9 +1047,10 @@ function AppContent() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeTab, anyModalOpen, selectedDateStr, openBookingModal]);
+  }, [activeTab, anyModalOpen, calendarContextMenu, selectedDateStr, openBookingModal]);
 
-  const isInitialLoading = bookings.length === 0 && (syncStatus === 'loading' || syncStatus === 'reconnecting');
+  const isDataUnavailable = !hasHydratedCache && syncStatus === 'error';
+  const isInitialLoading = !hasHydratedCache && syncStatus !== 'error' && syncStatus !== 'live';
   const isBusySync = syncStatus === 'loading' || syncStatus === 'syncing' || syncStatus === 'reconnecting';
   const lastSyncTimeLabel = lastSyncedAt ? getCurrentTimeStr(lastSyncedAt) : null;
 
@@ -1149,7 +1076,7 @@ function AppContent() {
                 ) : (
                   <AlertCircle size={16} className="shrink-0" />
                 )}
-                <span className="leading-snug">{toast.message}</span>
+                <span role={toast.type === 'error' ? 'alert' : 'status'} className="leading-snug">{toast.message}</span>
               </div>
               <button
                 type="button"
@@ -1261,6 +1188,7 @@ function AppContent() {
                     <button
                       key={id}
                       type="button"
+                      aria-pressed={active}
                       onClick={() => setActiveTab(id)}
                       className={`relative inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold transition-colors cursor-pointer ${
                         active ? 'text-[#B85A1F]' : 'text-[#6E665C] hover:text-[#1E1B18]'
@@ -1304,10 +1232,10 @@ function AppContent() {
           <div className="rounded-2xl border border-[#F0CFAF] bg-[#FFF6EB] px-4 py-3 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 text-xs sm:text-sm text-[#8E4716] min-w-0">
               <WifiOff size={16} className="shrink-0" />
-              <span className="truncate">
-                {bookings.length > 0
+              <span>
+                {hasHydratedCache
                   ? '暫時無法連線至雲端，目前顯示先前快取資料。'
-                  : '目前無法連線至雲端資料庫，請檢查網路後重試。'}
+                  : '目前無法確認場地空檔，請連網後重新整理。'}
               </span>
             </div>
             <button
@@ -1356,6 +1284,7 @@ function AppContent() {
                 bookings={bookings}
                 orderedVenues={orderedVenues}
                 isInitialLoading={isInitialLoading}
+                isDataUnavailable={isDataUnavailable}
                 onQuickBook={(venue) => openBookingModal(venue, false, getTodayStr())}
                 onEditBooking={(b) => openBookingModal(b, true)}
                 onCopyBooking={handleCopy}
@@ -1373,6 +1302,7 @@ function AppContent() {
                 bookings={bookings}
                 orderedVenues={orderedVenues}
                 isInitialLoading={isInitialLoading}
+                isDataUnavailable={isDataUnavailable}
                 currentDate={currentDate}
                 selectedDateStr={selectedDateStr}
                 selectedVenues={selectedVenues}
@@ -1450,6 +1380,7 @@ function AppContent() {
         <div className="grid grid-cols-3 items-center gap-2 max-w-md mx-auto">
           <button
             type="button"
+            aria-pressed={activeTab === 'calendar'}
             onClick={() => setActiveTab('calendar')}
             className={`relative flex flex-col items-center justify-center py-1.5 rounded-xl transition active:scale-95 cursor-pointer ${
               activeTab === 'calendar' ? 'text-[#B85A1F] font-bold' : 'text-[#7A7167] font-medium'
@@ -1478,6 +1409,7 @@ function AppContent() {
 
           <button
             type="button"
+            aria-pressed={activeTab === 'dashboard'}
             onClick={() => setActiveTab('dashboard')}
             className={`relative flex flex-col items-center justify-center py-1.5 rounded-xl transition active:scale-95 cursor-pointer ${
               activeTab === 'dashboard' ? 'text-[#B85A1F] font-bold' : 'text-[#7A7167] font-medium'
@@ -1504,7 +1436,9 @@ function AppContent() {
         bookings={bookings}
         orderedVenues={orderedVenues}
         isSubmitting={isSubmitting}
-        disableEscape={seriesConfirmModal.isOpen || deleteConfirmModal.isOpen}
+        availabilityConfirmed={syncStatus === 'live'}
+        disableEscape={seriesConfirmModal.isOpen || deleteConfirmModal.isOpen || restaurantChecklist !== null}
+        onViewRestaurantChecklist={(trigger) => openRestaurantChecklist('', trigger)}
         onClose={() => setIsModalOpen(false)}
         onInputChange={handleInputChange}
         onPatchForm={handlePatchForm}

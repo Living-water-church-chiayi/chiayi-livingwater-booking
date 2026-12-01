@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ClipboardList,
   Clock,
   MapPin,
   Repeat,
@@ -17,15 +18,16 @@ import { motion, AnimatePresence } from 'motion/react';
 import {
   CHURCH_WIDE_VENUE,
   LATEST_START_TIME,
+  MARK_RESTAURANT_VENUE,
   MAX_BOOKING_TIME,
   MIN_BOOKING_TIME,
   RECENT_BORROWERS_KEY,
   VENUES,
 } from '../constants';
 import type { Booking, BookingFormData, RepeatType } from '../types';
+import { findNextAvailableSlot, getBlockingDayBookings } from '../utils/availability';
 import {
   addDaysToDateStr,
-  compareBookingsForDisplay,
   computeRepeatOccurrenceCount,
   formatDateWithWeekday,
   formatDurationLabel,
@@ -51,6 +53,7 @@ interface BookingModalProps {
   formData: BookingFormData;
   bookings: Booking[];
   orderedVenues?: string[];
+  availabilityConfirmed: boolean;
   isSubmitting: boolean;
   disableEscape?: boolean;
   onClose: () => void;
@@ -58,6 +61,7 @@ interface BookingModalProps {
   onPatchForm: (patch: Partial<BookingFormData>) => void;
   onSubmit: (e: React.FormEvent) => void;
   onDelete: () => void;
+  onViewRestaurantChecklist: (trigger: HTMLButtonElement) => void;
 }
 
 const TIME_SLOT_PRESETS = [
@@ -193,6 +197,8 @@ function SmartAutocompleteInput({
   }, [value, options]);
 
   const showMenu = open && matches.length > 0;
+  const fieldId = `booking-${name}`;
+  const listId = `${fieldId}-options`;
 
   return (
     <div className="relative">
@@ -200,6 +206,14 @@ function SmartAutocompleteInput({
         ref={resolvedRef}
         type="text"
         name={name}
+        id={fieldId}
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded={showMenu}
+        aria-controls={showMenu ? listId : undefined}
+        aria-activedescendant={showMenu && matches[activeIdx] ? `${listId}-${activeIdx}` : undefined}
+        aria-invalid={hasError || undefined}
+        aria-describedby={hasError ? `${fieldId}-error` : undefined}
         required
         maxLength={maxLength}
         autoComplete="off"
@@ -209,13 +223,17 @@ function SmartAutocompleteInput({
           setOpen(true);
           setActiveIdx(-1);
           const el = e.currentTarget;
-          // Scroll focused field into the sweet spot above iOS/Android virtual keyboard
-          window.setTimeout(() => {
-            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          }, 180);
+          if (window.matchMedia('(pointer: coarse)').matches) {
+            window.setTimeout(() => {
+              if (document.activeElement === el) el.scrollIntoView({ block: 'center', behavior: 'auto' });
+            }, 180);
+          }
         }}
-        onBlur={() => {
-          window.setTimeout(() => setOpen(false), 140);
+        onBlur={(event) => {
+          const field = event.currentTarget;
+          window.setTimeout(() => {
+            if (document.activeElement !== field) setOpen(false);
+          }, 140);
         }}
         onChange={(e) => {
           onChange(e.target.value);
@@ -223,17 +241,24 @@ function SmartAutocompleteInput({
           setActiveIdx(-1);
         }}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) {
+            e.stopPropagation();
+            return;
+          }
+          if (matches.length > 0 && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+            e.preventDefault();
+            setOpen(true);
+            const index = showMenu ? activeIdx : -1;
+            const nextIndex = e.key === 'ArrowDown'
+              ? (index + 1) % matches.length
+              : (index > 0 ? index : matches.length) - 1;
+            setActiveIdx(nextIndex);
+            requestAnimationFrame(() =>
+              document.getElementById(`${listId}-${nextIndex}`)?.scrollIntoView({ block: 'nearest' })
+            );
+            return;
+          }
           if (showMenu) {
-            if (e.key === 'ArrowDown') {
-              e.preventDefault();
-              setActiveIdx((i) => (i + 1) % matches.length);
-              return;
-            }
-            if (e.key === 'ArrowUp') {
-              e.preventDefault();
-              setActiveIdx((i) => (i <= 0 ? matches.length - 1 : i - 1));
-              return;
-            }
             if (e.key === 'Enter' && activeIdx >= 0 && matches[activeIdx]) {
               e.preventDefault();
               onChange(matches[activeIdx].value);
@@ -270,7 +295,7 @@ function SmartAutocompleteInput({
             resolvedRef.current?.focus();
           }}
           className="absolute right-2 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full text-[#9A9085] hover:text-[#1E1B18] hover:bg-[#EFEAE1] flex items-center justify-center transition cursor-pointer"
-          aria-label="清除輸入"
+          aria-label={name === 'borrower' ? '清除借用人或單位' : '清除借用用途'}
         >
           <X size={14} />
         </button>
@@ -279,6 +304,9 @@ function SmartAutocompleteInput({
       <AnimatePresence>
         {showMenu && (
           <motion.div
+            id={listId}
+            role="listbox"
+            aria-label={name === 'borrower' ? '建議借用人或單位' : '建議用途'}
             initial={{ opacity: 0, y: dropdownDirection === 'up' ? 4 : -4, scale: 0.98 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: dropdownDirection === 'up' ? 4 : -4, scale: 0.98 }}
@@ -290,7 +318,11 @@ function SmartAutocompleteInput({
             {matches.map((opt, idx) => (
               <button
                 key={opt.value}
+                id={`${listId}-${idx}`}
                 type="button"
+                role="option"
+                aria-selected={idx === activeIdx}
+                tabIndex={-1}
                 onMouseDown={(e) => {
                   // Prevent input blur before click finishes, while still allowing touch scroll without accidental tap!
                   e.preventDefault();
@@ -326,6 +358,7 @@ export default function BookingModal({
   formData,
   bookings,
   orderedVenues,
+  availabilityConfirmed,
   isSubmitting,
   disableEscape = false,
   onClose,
@@ -333,6 +366,7 @@ export default function BookingModal({
   onPatchForm,
   onSubmit,
   onDelete,
+  onViewRestaurantChecklist,
 }: BookingModalProps) {
   const [showAllPurposes, setShowAllPurposes] = useState(false);
   const [showAllBorrowers, setShowAllBorrowers] = useState(false);
@@ -341,6 +375,7 @@ export default function BookingModal({
   const [viewportMaxHeight, setViewportMaxHeight] = useState<number | null>(null);
 
   const dateInputRef = useRef<HTMLInputElement | null>(null);
+  const startTimeSelectRef = useRef<HTMLSelectElement | null>(null);
   const repeatUntilInputRef = useRef<HTMLInputElement | null>(null);
   const borrowerInputRef = useRef<HTMLInputElement | null>(null);
   const purposeInputRef = useRef<HTMLInputElement | null>(null);
@@ -557,14 +592,7 @@ export default function BookingModal({
 
   const existingDaySlots = useMemo(() => {
     if (!isOpen || !formData.date) return [];
-    return bookings
-      .filter((b) => {
-        if (b.id === editingId) return false;
-        if (b.date !== formData.date) return false;
-        if (isFormChurchWideLocking) return true;
-        return isChurchWideBooking(b) || b.venue === formData.venue;
-      })
-      .sort(compareBookingsForDisplay);
+    return getBlockingDayBookings(bookings, formData.date, formData.venue, isFormChurchWideLocking, editingId);
   }, [isOpen, bookings, editingId, formData.date, formData.venue, isFormChurchWideLocking]);
 
   const repeatCount = useMemo(
@@ -579,6 +607,22 @@ export default function BookingModal({
   );
 
   const isConflict = conflicts.length > 0;
+  const selectedStart = timeToMinutes(formData.startTime);
+  const earliestStart = formData.date === todayStr ? getCurrentTimeStr() : MIN_BOOKING_TIME;
+  const nextFreeSlot = availabilityConfirmed && isConflict && formData.date >= todayStr
+    ? findNextAvailableSlot(
+        existingDaySlots,
+        Math.max(selectedStart, timeToMinutes(earliestStart)),
+        timeToMinutes(formData.endTime) - selectedStart
+      )
+    : null;
+  let availabilityLabel = '可借用';
+  if (!formData.date) availabilityLabel = '請選日期';
+  else if (formData.date < todayStr) availabilityLabel = '日期已過';
+  else if (!formData.startTime || !formData.endTime || formData.startTime >= formData.endTime) availabilityLabel = '請調整時間';
+  else if (formData.startTime < earliestStart) availabilityLabel = '開始時間已過';
+  else if (!availabilityConfirmed) availabilityLabel = '待同步';
+  else if (isConflict) availabilityLabel = '有衝突';
   const hasChurchWideConflict = conflicts.some(isChurchWideBooking);
   const durationLabel = formatDurationLabel(formData.startTime, formData.endTime);
 
@@ -609,16 +653,18 @@ export default function BookingModal({
   const handleFormSubmit = (e: React.FormEvent) => {
     if (!formData.borrower.trim()) {
       setMissingField('borrower');
-      borrowerInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      e.preventDefault();
       borrowerInputRef.current?.focus();
-    } else if (!formData.purpose.trim()) {
-      setMissingField('purpose');
-      purposeInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      purposeInputRef.current?.focus();
-    } else {
-      setMissingField(null);
-      saveRecentBorrower(formData.borrower);
+      return;
     }
+    if (!formData.purpose.trim()) {
+      setMissingField('purpose');
+      e.preventDefault();
+      purposeInputRef.current?.focus();
+      return;
+    }
+    setMissingField(null);
+    saveRecentBorrower(formData.borrower);
     onSubmit(e);
   };
 
@@ -690,11 +736,14 @@ export default function BookingModal({
                   </span>
                   {durationLabel && <span className="opacity-70">({durationLabel})</span>}
                 </div>
-                {isConflict ? (
-                  <span className="shrink-0 text-[11px] font-bold text-[#C43E3E]">有衝突</span>
-                ) : (
-                  <span className="shrink-0 text-[11px] font-bold text-[#2B7A62]">可借用</span>
-                )}
+                <span
+                  role="status"
+                  className={`shrink-0 text-[11px] font-bold ${
+                    availabilityLabel === '可借用' ? 'text-[#1F5E48]' : availabilityLabel === '有衝突' ? 'text-[#9A2B2B]' : 'text-[#6E665C]'
+                  }`}
+                >
+                  {availabilityLabel}
+                </span>
               </div>
             </div>
 
@@ -714,7 +763,7 @@ export default function BookingModal({
                       <div className="p-3.5 bg-[#FDF1F1] border border-[#EFC2C2] rounded-2xl flex items-start gap-2.5">
                         <AlertCircle className="text-[#C43E3E] shrink-0 mt-0.5" size={17} />
                         <div className="text-xs sm:text-sm text-[#8F2424] min-w-0">
-                          <p className="font-bold">此時段已有衝突</p>
+                          <p className="font-bold">{availabilityConfirmed ? '此時段已有衝突' : '上次同步時，此時段已有衝突'}</p>
                           <p className="mt-0.5 opacity-90">
                             {hasChurchWideConflict
                               ? '此時段為全教會聚會時段，全空間暫停借用。'
@@ -728,6 +777,19 @@ export default function BookingModal({
                             ))}
                             {conflicts.length > 3 && <p>• 另外還有 {conflicts.length - 3} 筆衝突</p>}
                           </div>
+                          {nextFreeSlot && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onPatchForm(nextFreeSlot);
+                                startTimeSelectRef.current?.focus();
+                              }}
+                              className="mt-2 inline-flex min-h-10 items-center gap-1.5 rounded-xl border border-[#E3DBD0] bg-white px-3 text-xs font-semibold text-(--ink-primary) hover:border-(--brand-accent) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--brand-accent) motion-safe:transition-transform motion-safe:active:scale-[0.98] cursor-pointer"
+                            >
+                              <Clock size={14} aria-hidden="true" />
+                              改用當日空檔 {nextFreeSlot.startTime}–{nextFreeSlot.endTime}
+                            </button>
+                          )}
                         </div>
                       </div>
                     </motion.div>
@@ -804,6 +866,7 @@ export default function BookingModal({
                           <button
                             key={v}
                             type="button"
+                            aria-pressed={isSelected}
                             onClick={() => onPatchForm({ venue: v })}
                             className={`relative px-2.5 min-h-[40px] sm:min-h-[36px] rounded-xl text-xs font-semibold border text-left transition active:scale-95 flex items-center justify-between gap-1 cursor-pointer ${
                               isSelected
@@ -830,6 +893,18 @@ export default function BookingModal({
                         );
                       })}
                     </div>
+                  )}
+                  {!isFormChurchWideType && formData.venue === MARK_RESTAURANT_VENUE && (
+                    <button
+                      type="button"
+                      aria-haspopup="dialog"
+                      disabled={isSubmitting}
+                      onClick={(event) => onViewRestaurantChecklist(event.currentTarget)}
+                      className="inline-flex min-h-10 items-center gap-1.5 rounded-lg px-2 text-sm font-semibold text-[#8E4716] hover:bg-[#FFF3E3] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--brand-accent) motion-safe:transition-transform motion-safe:active:scale-[0.98] disabled:opacity-50 cursor-pointer"
+                    >
+                      <ClipboardList size={15} aria-hidden="true" />
+                      查看餐廳整理檢查表
+                    </button>
                   )}
                 </div>
 
@@ -902,6 +977,7 @@ export default function BookingModal({
                           </span>
                           <ChevronDown size={14} className="text-[#8A8177] shrink-0 pointer-events-none" />
                           <select
+                            ref={startTimeSelectRef}
                             name="startTime"
                             aria-label="開始時間"
                             value={formData.startTime}
@@ -1077,7 +1153,7 @@ export default function BookingModal({
                   {/* Borrower */}
                   <div className="space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <label className="text-xs font-bold uppercase tracking-wider text-[#7A7167] inline-flex items-center gap-1.5">
+                      <label htmlFor="booking-borrower" className="text-xs font-bold uppercase tracking-wider text-[#7A7167] inline-flex items-center gap-1.5">
                         <Users size={13} className="text-[#B85A1F]" />
                         借用人 / 單位 <span className="text-[#C43E3E]">*</span>
                       </label>
@@ -1135,6 +1211,11 @@ export default function BookingModal({
                       </div>
                     )}
 
+                    {missingField === 'borrower' && (
+                      <p id="booking-borrower-error" role="alert" className="text-xs font-semibold text-[#9A2B2B]">
+                        請填寫借用人或單位名稱。
+                      </p>
+                    )}
                     <SmartAutocompleteInput
                       inputRef={borrowerInputRef}
                       name="borrower"
@@ -1156,7 +1237,7 @@ export default function BookingModal({
                   {/* Purpose (Opens dropdown UPWARD so mobile keyboard NEVER covers suggestions!) */}
                   <div className="space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <label className="text-xs font-bold uppercase tracking-wider text-[#7A7167] inline-flex items-center gap-1.5">
+                      <label htmlFor="booking-purpose" className="text-xs font-bold uppercase tracking-wider text-[#7A7167] inline-flex items-center gap-1.5">
                         <Sparkles size={13} className="text-[#B85A1F]" />
                         借用用途 <span className="text-[#C43E3E]">*</span>
                       </label>
@@ -1205,6 +1286,11 @@ export default function BookingModal({
                       ))}
                     </div>
 
+                    {missingField === 'purpose' && (
+                      <p id="booking-purpose-error" role="alert" className="text-xs font-semibold text-[#9A2B2B]">
+                        請填寫借用用途。
+                      </p>
+                    )}
                     <SmartAutocompleteInput
                       inputRef={purposeInputRef}
                       name="purpose"

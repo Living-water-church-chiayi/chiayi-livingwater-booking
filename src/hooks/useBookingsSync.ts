@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   collection,
-  getDocs,
   getDocsFromCache,
   getDocsFromServer,
   onSnapshot,
@@ -18,21 +17,25 @@ const SERVER_FETCH_TIMEOUT_MS = 6500;
 const SLEEP_RESET_THRESHOLD_MS = 25_000;
 const RESUME_COOLDOWN_MS = 1500;
 const CACHE_PAST_WINDOW_DAYS = 60;
+const INITIAL_RETRY_DELAY_MS = 3000;
+const MAX_RETRY_DELAY_MS = 60_000;
 
-function readCachedBookings(): Booking[] {
+function readCachedBookings(): Booking[] | null {
   try {
     const raw = window.localStorage.getItem(BOOKINGS_CACHE_KEY);
-    if (!raw) return [];
+    if (!raw) return null;
     const parsed = JSON.parse(raw) as { bookings?: Booking[] };
     if (Array.isArray(parsed?.bookings)) {
-      return parsed.bookings.filter(
-        (b) => b && typeof b.id === 'string' && typeof b.date === 'string' && typeof b.startTime === 'string' && typeof b.endTime === 'string'
+      const valid = parsed.bookings.every((b) =>
+        b && [b.id, b.date, b.startTime, b.endTime, b.venue, b.borrower, b.purpose]
+          .every((field) => typeof field === 'string')
       );
+      return valid ? parsed.bookings : null;
     }
   } catch {
     // ignore corrupted/unavailable localStorage
   }
-  return [];
+  return null;
 }
 
 function writeCachedBookings(bookings: Booking[]): void {
@@ -117,15 +120,11 @@ export interface BookingsSyncState {
  * 4. Watchdog timeout (6.5s) on server fetches that automatically cycles disableNetwork/enableNetwork & retries.
  */
 export function useBookingsSync(): BookingsSyncState {
-  const initialCacheRef = useRef<Booking[] | null>(null);
-  if (initialCacheRef.current === null) {
-    initialCacheRef.current = typeof window !== 'undefined' ? readCachedBookings() : [];
-  }
-
-  const [bookings, setBookings] = useState<Booking[]>(initialCacheRef.current);
-  const [hasHydratedCache] = useState<boolean>(initialCacheRef.current.length > 0);
+  const [initialCache] = useState(readCachedBookings);
+  const [bookings, setBookings] = useState<Booking[]>(initialCache ?? []);
+  const [hasHydratedCache, setHasHydratedCache] = useState(initialCache !== null);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(
-    initialCacheRef.current.length > 0 ? 'syncing' : 'loading'
+    !navigator.onLine ? 'error' : initialCache !== null ? 'syncing' : 'loading'
   );
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
   const [listenerVersion, setListenerVersion] = useState(0);
@@ -136,10 +135,11 @@ export function useBookingsSync(): BookingsSyncState {
   const lastResumeAtRef = useRef(0);
   const hiddenAtRef = useRef<number | null>(null);
   const retryTimerRef = useRef<number | null>(null);
+  const retryDelayRef = useRef(INITIAL_RETRY_DELAY_MS);
   const bookingsCountRef = useRef(bookings.length);
   bookingsCountRef.current = bookings.length;
 
-  const bookingsQueryRef = useRef(
+  const [bookingsQuery] = useState(() =>
     query(collection(db, 'bookings'), orderBy('date', 'asc'), orderBy('startTime', 'asc'))
   );
 
@@ -147,16 +147,32 @@ export function useBookingsSync(): BookingsSyncState {
     if (!isMountedRef.current) return;
     setBookings(list);
     if (list.length > 0 || fromServer) {
+      setHasHydratedCache(true);
       writeCachedBookings(list);
     }
     if (fromServer) {
-      setSyncStatus('live');
+      retryDelayRef.current = INITIAL_RETRY_DELAY_MS;
+      setSyncStatus(navigator.onLine ? 'live' : 'error');
       setLastSyncedAt(new Date());
     }
   }, []);
 
+  const scheduleRetry = useCallback((retry: () => void) => {
+    if (!isMountedRef.current || !navigator.onLine || retryTimerRef.current !== null) return;
+    const delay = retryDelayRef.current;
+    retryDelayRef.current = Math.min(delay * 2, MAX_RETRY_DELAY_MS);
+    retryTimerRef.current = window.setTimeout(() => {
+      retryTimerRef.current = null;
+      if (isMountedRef.current && navigator.onLine && document.visibilityState !== 'hidden') retry();
+    }, delay);
+  }, []);
+
   const refreshNow = useCallback(
     async (forceReconnect = false) => {
+      if (!navigator.onLine) {
+        if (isMountedRef.current) setSyncStatus('error');
+        return;
+      }
       if (refreshInFlightRef.current) {
         if (forceReconnect) {
           pendingForceReconnectRef.current = true;
@@ -175,7 +191,7 @@ export function useBookingsSync(): BookingsSyncState {
         );
       }
 
-      const q = bookingsQueryRef.current;
+      const q = bookingsQuery;
 
       try {
         if (forceReconnect) {
@@ -192,6 +208,10 @@ export function useBookingsSync(): BookingsSyncState {
         );
         applyList(snapshotToBookings(serverSnap), true);
       } catch (firstErr) {
+        if (!navigator.onLine) {
+          if (isMountedRef.current) setSyncStatus('error');
+          return;
+        }
         console.warn('Primary Firestore server sync stalled/failed, recycling network:', firstErr);
         if (isMountedRef.current) {
           setSyncStatus('reconnecting');
@@ -221,14 +241,7 @@ export function useBookingsSync(): BookingsSyncState {
           if (isMountedRef.current) {
             setSyncStatus('error');
           }
-          if (retryTimerRef.current === null) {
-            retryTimerRef.current = window.setTimeout(() => {
-              retryTimerRef.current = null;
-              if (isMountedRef.current && document.visibilityState !== 'hidden') {
-                void refreshNow(true);
-              }
-            }, 5000);
-          }
+          scheduleRetry(() => void refreshNow(true));
         }
       } finally {
         refreshInFlightRef.current = false;
@@ -238,30 +251,38 @@ export function useBookingsSync(): BookingsSyncState {
         }
       }
     },
-    [applyList]
+    [applyList, bookingsQuery, scheduleRetry]
   );
 
   // Used right before writes (conflict check) with timeout & reconnect protection
   const fetchFreshBookings = useCallback(async (): Promise<Booking[]> => {
-    const q = bookingsQueryRef.current;
+    if (!navigator.onLine) throw new Error('需要網路連線才能確認預約時段。');
+    const readServer = () => withTimeout(
+      getDocsFromServer(bookingsQuery), SERVER_FETCH_TIMEOUT_MS, 'Pre-write server check'
+    );
+    let snap: QuerySnapshot;
     try {
-      const snap = await withTimeout(getDocsFromServer(q), SERVER_FETCH_TIMEOUT_MS, 'Pre-write server check');
-      const list = snapshotToBookings(snap);
-      applyList(list, true);
-      return list;
+      snap = await readServer();
     } catch {
-      await resetFirestoreNetwork();
-      const snap = await withTimeout(getDocs(q), SERVER_FETCH_TIMEOUT_MS, 'Pre-write fallback check');
-      const list = snapshotToBookings(snap);
-      applyList(list, true);
-      return list;
+      if (isMountedRef.current) setSyncStatus('reconnecting');
+      try {
+        await resetFirestoreNetwork();
+        snap = await readServer();
+      } catch (error) {
+        if (isMountedRef.current) setSyncStatus('error');
+        scheduleRetry(() => void refreshNow(true));
+        throw error;
+      }
     }
-  }, [applyList]);
+    const list = snapshotToBookings(snap);
+    applyList(list, true);
+    return list;
+  }, [applyList, bookingsQuery, refreshNow, scheduleRetry]);
 
   // Attach real-time Firestore listener (re-attaches cleanly whenever listenerVersion increments)
   useEffect(() => {
     isMountedRef.current = true;
-    const q = bookingsQueryRef.current;
+    const q = bookingsQuery;
 
     const unsubscribe = onSnapshot(
       q,
@@ -269,6 +290,9 @@ export function useBookingsSync(): BookingsSyncState {
       (snapshot) => {
         if (!isMountedRef.current) return;
         const fromServer = !snapshot.metadata.fromCache;
+        if (!fromServer) {
+          setSyncStatus((prev) => prev === 'live' || !navigator.onLine ? 'error' : prev);
+        }
         const list = snapshotToBookings(snapshot);
         // Never overwrite hydrated cache with an empty initial cache-miss snapshot
         if (list.length === 0 && !fromServer && bookingsCountRef.current > 0) {
@@ -283,23 +307,16 @@ export function useBookingsSync(): BookingsSyncState {
           // logged inside handleFirestoreError
         }
         if (isMountedRef.current) {
-          setSyncStatus('reconnecting');
+          setSyncStatus(navigator.onLine ? 'reconnecting' : 'error');
         }
-        if (retryTimerRef.current === null) {
-          retryTimerRef.current = window.setTimeout(() => {
-            retryTimerRef.current = null;
-            if (isMountedRef.current) {
-              void refreshNow(true);
-            }
-          }, 3000);
-        }
+        scheduleRetry(() => void refreshNow(true));
       }
     );
 
     return () => {
       unsubscribe();
     };
-  }, [listenerVersion, applyList, refreshNow]);
+  }, [listenerVersion, applyList, bookingsQuery, refreshNow, scheduleRetry]);
 
   // Initial server sync + PWA lifecycle resume detection (iOS standalone + Android PWA + bfcache)
   useEffect(() => {
@@ -339,10 +356,12 @@ export function useBookingsSync(): BookingsSyncState {
       lastResumeAtRef.current = Date.now();
       void refreshNow(true);
     };
+    const handleOffline = () => setSyncStatus('error');
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('pageshow', handlePageShow);
     window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
 
     return () => {
       isMountedRef.current = false;
@@ -353,6 +372,7 @@ export function useBookingsSync(): BookingsSyncState {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('pageshow', handlePageShow);
       window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
     };
   }, [refreshNow]);
 

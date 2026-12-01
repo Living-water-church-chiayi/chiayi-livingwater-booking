@@ -1,113 +1,64 @@
-const CACHE_NAME = 'chiayi-livingwater-pwa-v1';
-const CORE_SHELL_URLS = [
-  './',
-  './index.html',
-  './manifest.webmanifest',
-  './logo.svg',
-  './apple-touch-icon.png',
-  './icon-192.png',
-  './icon-512.png',
+// Vite supplies the exact HTML and hashed assets for this release.
+const BUILD = /* precache manifest */ null;
+const CACHE_PREFIX = 'chiayi-livingwater-booking:';
+const CACHE_NAME = CACHE_PREFIX + BUILD.id;
+const CORE_FILES = [
+  'manifest.webmanifest', 'logo.svg', 'favicon.svg', 'apple-touch-icon.png',
+  'icon-192.png', 'icon-512.png',
 ];
+const scope = self.registration.scope;
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches
-      .open(CACHE_NAME)
-      .then((cache) =>
-        Promise.all(
-          CORE_SHELL_URLS.map((url) =>
-            cache.add(new Request(url, { cache: 'reload' })).catch(() => undefined)
-          )
-        )
-      )
-      .then(() => self.skipWaiting())
-  );
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE_NAME);
+    const requests = [...BUILD.files, ...CORE_FILES].map((file) =>
+      new Request(new URL(file, scope), { cache: 'reload' })
+    );
+    // A partial download must not replace the last working offline version.
+    await cache.addAll(requests);
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches
-      .keys()
-      .then((keys) =>
-        Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key)))
-      )
-      .then(() => self.clients.claim())
-  );
+  event.waitUntil((async () => {
+    const names = await caches.keys();
+    const obsolete = names.filter((name) =>
+      name === 'chiayi-livingwater-pwa-v1' || (name.startsWith(CACHE_PREFIX) && name !== CACHE_NAME)
+    );
+    await Promise.all(obsolete.map((name) => caches.delete(name)));
+    await self.clients.claim();
+  })());
 });
 
-async function trimCacheIfNeeded(cache) {
-  try {
-    const keys = await cache.keys();
-    if (keys.length <= 45) return;
-    // Remove oldest hashed asset entries while keeping core shell intact
-    const removable = keys.filter((req) => req.url.includes('/assets/'));
-    const excess = keys.length - 35;
-    await Promise.all(removable.slice(0, Math.max(0, excess)).map((req) => cache.delete(req)));
-  } catch {
-    // Ignore cache pruning errors
-  }
+function offlinePage() {
+  return new Response(BUILD.html, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
 }
 
 self.addEventListener('fetch', (event) => {
   const { request } = event;
-  if (request.method !== 'GET') return;
+  if (request.method !== 'GET' || !request.url.startsWith(scope)) return;
 
   const url = new URL(request.url);
-  // Never intercept cross-origin APIs (Firebase/Firestore handles its own IndexedDB persistence)
-  if (url.origin !== self.location.origin) return;
-
-  // 1. Navigation / HTML shell: Network-First so new deployments always arrive immediately
-  if (request.mode === 'navigate' || url.pathname.endsWith('/index.html')) {
+  const file = url.pathname.slice(new URL(scope).pathname.length);
+  if (request.mode === 'navigate' && (!file || file === 'index.html')) {
     event.respondWith(
-      fetch(request)
-        .then((response) => {
-          if (response && response.ok && response.type === 'basic') {
-            const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put('./index.html', copy));
-          }
-          return response;
-        })
-        .catch(async () => {
-          const cache = await caches.open(CACHE_NAME);
-          return (
-            (await cache.match('./index.html')) ||
-            (await cache.match('./')) ||
-            Response.error()
-          );
-        })
+      fetch(request).then((response) => response.status >= 500 ? offlinePage() : response, offlinePage)
     );
     return;
   }
 
-  // 2. Hashed Vite build assets (/assets/*): Cache-First (content-hashed, immutable)
-  if (url.pathname.includes('/assets/')) {
-    event.respondWith(
-      caches.open(CACHE_NAME).then(async (cache) => {
-        const cached = await cache.match(request);
-        if (cached) return cached;
-        const response = await fetch(request);
-        if (response && response.ok && response.type === 'basic') {
-          cache.put(request, response.clone()).then(() => trimCacheIfNeeded(cache));
-        }
-        return response;
-      })
-    );
-    return;
-  }
-
-  // 3. Same-origin static files (icons, manifest, logo): Stale-While-Revalidate
-  event.respondWith(
-    caches.open(CACHE_NAME).then(async (cache) => {
-      const cached = await cache.match(request);
-      const networkPromise = fetch(request)
-        .then((response) => {
-          if (response && response.ok && response.type === 'basic') {
-            cache.put(request, response.clone());
-          }
-          return response;
-        })
-        .catch(() => cached);
-      return cached || networkPromise;
-    })
-  );
+  // Only answer for files belonging to this build. New releases can load their
+  // own assets directly while a previous worker still controls the open page.
+  if (!BUILD.files.includes(file) && !CORE_FILES.includes(file)) return;
+  event.respondWith((async () => {
+    try {
+      const cache = await caches.open(CACHE_NAME);
+      const cached = await cache.match(request, { ignoreSearch: true });
+      if (cached) return cached;
+    } catch {
+      // Storage may be unavailable even though the device is online.
+    }
+    return fetch(request);
+  })());
 });

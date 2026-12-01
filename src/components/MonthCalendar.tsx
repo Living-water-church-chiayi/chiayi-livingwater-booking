@@ -1,4 +1,4 @@
-import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar as CalendarIcon,
   ChevronLeft,
@@ -14,8 +14,8 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { AnimatePresence, motion } from 'motion/react';
-import { MONTH_NAMES, VENUES, WEEKDAYS } from '../constants';
+import { motion } from 'motion/react';
+import { LATEST_START_TIME, MONTH_NAMES, VENUES, WEEKDAYS } from '../constants';
 import type { Booking } from '../types';
 import {
   addDaysToDateStr,
@@ -23,16 +23,20 @@ import {
   formatDateShort,
   formatDurationLabel,
   getBookingStyle,
+  getBookingType,
   getBookingVenueLabel,
+  getCurrentTimeStr,
   getTodayStr,
   getVenueStyle,
   isChurchWideBooking,
+  isChurchWideBookingType,
 } from '../utils/bookingUtils';
 
 interface MonthCalendarProps {
   bookings: Booking[];
   orderedVenues?: string[];
   isInitialLoading: boolean;
+  isDataUnavailable?: boolean;
   currentDate: Date;
   selectedDateStr: string;
   selectedVenues: string[];
@@ -45,7 +49,7 @@ interface MonthCalendarProps {
   onNextMonth: () => void;
   onGoToToday: () => void;
   onSelectDate: (dateStr: string) => void;
-  onContextMenuDate: (event: React.MouseEvent<HTMLDivElement>, dateStr: string) => void;
+  onContextMenuDate: (event: React.MouseEvent<HTMLElement>, dateStr: string) => void;
   onNewBooking: (dateStr: string) => void;
   onEditBooking: (booking: Booking) => void;
   onCopyBooking: (booking: Booking) => void;
@@ -67,7 +71,7 @@ const MOBILE_SHORT_VENUE: Record<string, string> = {
 };
 
 const getMobileEventLabel = (booking: Booking): string => {
-  if (isChurchWideBooking(booking)) {
+  if (isChurchWideBookingType(getBookingType(booking))) {
     return booking.purpose || '全教會';
   }
   return MOBILE_SHORT_VENUE[booking.venue] || booking.venue;
@@ -77,6 +81,7 @@ const MonthCalendar = memo(function MonthCalendar({
   bookings,
   orderedVenues,
   isInitialLoading,
+  isDataUnavailable = false,
   currentDate,
   selectedDateStr,
   selectedVenues,
@@ -99,6 +104,39 @@ const MonthCalendar = memo(function MonthCalendar({
   const sheetDragStartYRef = useRef<number | null>(null);
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
+
+  const searchRef = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => {
+    if (mobileSearchOpen) searchRef.current?.focus();
+  }, [mobileSearchOpen]);
+
+  const sheetRef = useRef<HTMLDialogElement>(null);
+  const gridRef = useRef<HTMLDivElement>(null);
+  const focusSelectedDay = useRef(false);
+
+  useLayoutEffect(() => {
+    if (focusSelectedDay.current) {
+      gridRef.current?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')?.focus();
+      focusSelectedDay.current = false;
+    }
+  }, [selectedDateStr]);
+
+  useLayoutEffect(() => {
+    const sheet = sheetRef.current;
+    if (!mobileSheetOpen || !sheet) return;
+    sheet.showModal();
+    return () => sheet.close();
+  }, [mobileSheetOpen]);
+
+  const closeMobileSheet = () => {
+    const sheet = sheetRef.current;
+    if (!sheet?.open) return;
+    sheet.close();
+    setMobileSheetOpen(false);
+    if (document.activeElement === document.body || gridRef.current?.contains(document.activeElement)) {
+      gridRef.current?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')?.focus({ preventScroll: true });
+    }
+  };
 
   // Close mobile bottom sheet automatically if viewport expands to desktop split-view
   useEffect(() => {
@@ -123,18 +161,6 @@ const MonthCalendar = memo(function MonthCalendar({
   const todayStr = getTodayStr();
   const year = currentDate.getFullYear();
   const month = currentDate.getMonth();
-  const monthKey = `${year}-${month}`;
-  const prevMonthValRef = useRef(year * 12 + month);
-  const [monthDirection, setMonthDirection] = useState(0);
-
-  useEffect(() => {
-    const curVal = year * 12 + month;
-    if (curVal !== prevMonthValRef.current) {
-      setMonthDirection(curVal > prevMonthValRef.current ? 1 : -1);
-      prevMonthValRef.current = curVal;
-    }
-  }, [year, month]);
-
   const daysInMonth = new Date(year, month + 1, 0).getDate();
   const firstDayOfMonth = new Date(year, month, 1).getDay();
 
@@ -147,7 +173,7 @@ const MonthCalendar = memo(function MonthCalendar({
     const byDate = new Map<string, Booking[]>();
 
     for (const b of bookings) {
-      const churchWide = isChurchWideBooking(b);
+      const churchWide = isChurchWideBookingType(getBookingType(b));
       if (!churchWide && !selectedVenueSet.has(b.venue)) continue;
 
       if (normalizedQuery) {
@@ -176,6 +202,10 @@ const MonthCalendar = memo(function MonthCalendar({
   const selectedDateBookings = bookingsByDate.get(selectedDateStr) ?? [];
 
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) {
+      swipeStartRef.current = null;
+      return;
+    }
     const t = e.changedTouches[0];
     swipeStartRef.current = { x: t.clientX, y: t.clientY };
   };
@@ -183,7 +213,7 @@ const MonthCalendar = memo(function MonthCalendar({
   const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
     const start = swipeStartRef.current;
     swipeStartRef.current = null;
-    if (!start) return;
+    if (!start || e.touches.length > 0) return;
     const t = e.changedTouches[0];
     const dx = t.clientX - start.x;
     const dy = t.clientY - start.y;
@@ -203,135 +233,140 @@ const MonthCalendar = memo(function MonthCalendar({
     onSelectDate(addDaysToDateStr(selectedDateStr, delta));
   };
 
+  const firstBookableDay = getCurrentTimeStr() >= LATEST_START_TIME ? addDaysToDateStr(todayStr, 1) : todayStr;
+  const canBookDay = selectedDateStr >= firstBookableDay;
+  const hasFilters = Boolean(normalizedQuery) || !isAllVenuesSelected;
+  const dayCountLabel = isDataUnavailable ? '無法取得預約資料' : isInitialLoading ? '讀取預約中…' : `共 ${selectedDateBookings.length} 筆預約`;
+
+  const handleDayKey = (event: React.KeyboardEvent<HTMLButtonElement>, date: string) => {
+    if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    const offset: Record<string, number> = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 };
+    if (event.key in offset) {
+      event.preventDefault();
+      focusSelectedDay.current = true;
+      onSelectDate(addDaysToDateStr(date, offset[event.key]));
+    } else if (event.key === 'Enter' && date >= firstBookableDay && window.matchMedia('(min-width: 1024px)').matches) {
+      event.preventDefault();
+      onNewBooking(date);
+    }
+  };
+
   const renderAgendaContent = (compact = false) => (
-    <AnimatePresence mode="wait" initial={false}>
-      <motion.div
-        key={isInitialLoading ? 'loading' : `${selectedDateStr}-${normalizedQuery}`}
-        initial={{ opacity: 0, y: 6 }}
-        animate={{ opacity: 1, y: 0 }}
-        exit={{ opacity: 0, y: -4 }}
-        transition={{ duration: 0.16, ease: 'easeOut' }}
-      >
-        {isInitialLoading ? (
-          <div className="space-y-2.5">
-            {Array.from({ length: 3 }).map((_, i) => (
-              <div
-                key={i}
-                className="h-24 rounded-2xl bg-[#F7F4EE] border border-[#ECE5DA] animate-pulse"
-              />
-            ))}
+    <div>
+      {isDataUnavailable ? (
+        <p className="rounded-2xl border border-[#E2D9CC] bg-[#FAF8F4] p-4 text-sm text-[#5C554C]">
+          無法取得當日預約。請連線後重新整理。
+        </p>
+      ) : isInitialLoading ? (
+        <div className="space-y-2.5">
+          {Array.from({ length: 3 }).map((_, i) => (
+            <div
+              key={i}
+              className="h-24 rounded-2xl bg-[#F7F4EE] border border-[#ECE5DA] motion-safe:animate-pulse"
+            />
+          ))}
+        </div>
+      ) : selectedDateBookings.length === 0 ? (
+        <div className="py-10 text-center rounded-2xl border border-dashed border-[#E2D9CC] bg-[#FCFBF8]">
+          <div className="w-11 h-11 rounded-2xl bg-white border border-[#EAE3D8] flex items-center justify-center mx-auto mb-2.5 text-[#C2B7A9]">
+            <CalendarIcon size={20} />
           </div>
-        ) : selectedDateBookings.length === 0 ? (
-          <div className="py-10 text-center rounded-2xl border border-dashed border-[#E2D9CC] bg-[#FCFBF8]">
-            <div className="w-11 h-11 rounded-2xl bg-white border border-[#EAE3D8] flex items-center justify-center mx-auto mb-2.5 text-[#C2B7A9]">
-              <CalendarIcon size={20} />
-            </div>
-            <p className="text-sm font-semibold text-[#6E665C]">
-              {normalizedQuery ? '找不到符合條件的預約' : '當日尚無場地預約'}
-            </p>
-            {!normalizedQuery && !compact && (
-              <button
-                type="button"
-                onClick={() => onNewBooking(selectedDateStr)}
-                className="mt-3 px-3.5 py-2 rounded-xl bg-[#FFF3E3] text-xs font-bold text-[#B85A1F] hover:bg-[#FDE7CC] active:scale-95 transition inline-flex items-center gap-1 cursor-pointer"
+          <p className="text-sm font-semibold text-[#6E665C]">
+            {hasFilters ? '當日沒有符合篩選條件的預約' : '當日尚無場地預約'}
+          </p>
+          {hasFilters && (
+            <button
+              type="button"
+              onClick={() => { onSearchChange(''); onSelectAllVenues(); }}
+              className="mt-3 px-3.5 py-2 rounded-xl bg-[#FFF3E3] text-xs font-bold text-[#B85A1F] hover:bg-[#FDE7CC] active:scale-95 transition inline-flex items-center gap-1 cursor-pointer"
+            >
+              清除篩選
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-2.5 lg:max-h-[calc(100vh-220px)] lg:overflow-y-auto custom-scrollbar lg:pr-0.5">
+          {selectedDateBookings.map((b, idx) => {
+            const style = getBookingStyle(b);
+            const duration = formatDurationLabel(b.startTime, b.endTime);
+            const churchWide = isChurchWideBookingType(getBookingType(b));
+            const venueLabel = churchWide && !isChurchWideBooking(b) ? '全教會活動（不封鎖場地）' : getBookingVenueLabel(b);
+
+            return (
+              <motion.article
+                key={b.id}
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.18, delay: Math.min(idx * 0.03, 0.15) }}
+                className={`relative rounded-2xl border p-3.5 transition-colors flex flex-col gap-2 ${style.card}`}
               >
-                <Plus size={14} />
-                安排這天的第一個時段
-              </button>
-            )}
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 gap-2.5 lg:max-h-[calc(100vh-220px)] lg:overflow-y-auto custom-scrollbar lg:pr-0.5">
-            {selectedDateBookings.map((b, idx) => {
-              const style = getBookingStyle(b);
-              const duration = formatDurationLabel(b.startTime, b.endTime);
-              const churchWide = isChurchWideBooking(b);
-
-              return (
-                <motion.div
-                  key={b.id}
-                  initial={{ opacity: 0, y: 6 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ duration: 0.18, delay: Math.min(idx * 0.03, 0.15) }}
-                  whileHover={{ y: -1 }}
-                  whileTap={{ scale: 0.985 }}
-                  onClick={() => onEditBooking(b)}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      onEditBooking(b);
-                    }
-                  }}
-                  className={`rounded-2xl border p-3.5 transition-colors cursor-pointer flex flex-col gap-2 ${style.card}`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-                      <span className="inline-flex items-center gap-1 text-sm font-bold tabular-nums text-[#1E1B18]">
-                        <Clock size={13} className="opacity-70 shrink-0" />
-                        {b.startTime}–{b.endTime}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                    <span className="inline-flex items-center gap-1 text-sm font-bold tabular-nums text-[#1E1B18]">
+                      <Clock size={13} className="opacity-70 shrink-0" />
+                      {b.startTime}–{b.endTime}
+                    </span>
+                    {duration && (
+                      <span className="px-1.5 py-0.5 rounded-md bg-white/80 text-[10px] font-semibold text-[#5C554C]">
+                        {duration}
                       </span>
-                      {duration && (
-                        <span className="px-1.5 py-0.5 rounded-md bg-white/80 text-[10px] font-semibold text-[#5C554C]">
-                          {duration}
-                        </span>
-                      )}
-                      {b.groupId && (
-                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-white/80 text-[10px] font-semibold text-[#5C554C]">
-                          <Repeat size={10} />
-                          重複
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onCopyBooking(b);
-                        }}
-                        className="w-8 h-8 rounded-lg bg-white/85 hover:bg-white text-[#5C554C] hover:text-[#B85A1F] flex items-center justify-center transition active:scale-95 cursor-pointer"
-                        title="複製此預約"
-                      >
-                        <Copy size={14} />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onEditBooking(b);
-                        }}
-                        className="w-8 h-8 rounded-lg bg-white/85 hover:bg-white text-[#5C554C] hover:text-[#B85A1F] flex items-center justify-center transition active:scale-95 cursor-pointer"
-                        title="編輯此預約"
-                      >
-                        <Edit2 size={14} />
-                      </button>
-                    </div>
+                    )}
+                    {b.groupId && (
+                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-white/80 text-[10px] font-semibold text-[#5C554C]">
+                        <Repeat size={10} />
+                        重複
+                      </span>
+                    )}
                   </div>
 
-                  <div className="flex items-center gap-2.5 flex-wrap text-xs sm:text-sm">
-                    <span className="inline-flex items-center gap-1 font-bold text-[#1E1B18]">
-                      <MapPin size={13} className="opacity-70 shrink-0" />
-                      {churchWide ? '全教會時段' : b.venue}
-                    </span>
-                    <span className="inline-flex items-center gap-1 text-[#4A433C] font-medium">
-                      <Users size={13} className="opacity-65 shrink-0" />
-                      {b.borrower}
-                    </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (compact) closeMobileSheet();
+                        onCopyBooking(b);
+                      }}
+                      className="relative z-10 grid size-10 sm:size-8 place-items-center rounded-lg bg-white/85 text-[#5C554C] hover:bg-white hover:text-[#B85A1F] focus-visible:outline-2 focus-visible:outline-[#B85A1F] motion-safe:active:scale-95 cursor-pointer"
+                      aria-label={`複製 ${b.venue} ${b.startTime} ${b.borrower} 的預約`}
+                      title="複製此預約"
+                    >
+                      <Copy size={14} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (compact) closeMobileSheet();
+                        onEditBooking(b);
+                      }}
+                      className="grid size-10 sm:size-8 place-items-center rounded-lg bg-white/85 text-[#5C554C] hover:bg-white hover:text-[#B85A1F] cursor-pointer after:absolute after:inset-0 after:rounded-2xl focus-visible:after:outline-2 focus-visible:after:outline-[#B85A1F]"
+                      aria-label={`編輯 ${b.venue} ${b.startTime} ${b.borrower} 的預約`}
+                      title="編輯此預約"
+                    >
+                      <Edit2 size={14} aria-hidden="true" />
+                    </button>
                   </div>
+                </div>
 
-                  <p className="text-xs text-[#5C554C] bg-white/65 rounded-xl px-3 py-1.5 border border-black/5 truncate">
-                    {b.purpose}
-                  </p>
-                </motion.div>
-              );
-            })}
-          </div>
-        )}
-      </motion.div>
-    </AnimatePresence>
+                <div className="flex items-center gap-2.5 flex-wrap text-xs sm:text-sm">
+                  <span className="inline-flex items-center gap-1 font-bold text-[#1E1B18]">
+                    <MapPin size={13} className="opacity-70 shrink-0" />
+                    {venueLabel}
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-[#4A433C] font-medium">
+                    <Users size={13} className="opacity-65 shrink-0" />
+                    {b.borrower}
+                  </span>
+                </div>
+
+                <p className="text-xs text-[#5C554C] bg-white/65 rounded-xl px-3 py-1.5 border border-black/5 truncate">
+                  {b.purpose}
+                </p>
+              </motion.article>
+            );
+          })}
+        </div>
+      )}
+    </div>
   );
 
   return (
@@ -349,7 +384,7 @@ const MonthCalendar = memo(function MonthCalendar({
                 {year} 年 {MONTH_NAMES[month]}
               </h2>
               <span className="text-[11px] font-semibold text-[#7A7167] bg-[#F3EFE8] px-2 py-0.5 rounded-full tabular-nums shrink-0">
-                {monthBookingCount} 筆
+                {isDataUnavailable ? '待同步' : isInitialLoading ? '讀取中…' : `${monthBookingCount} 筆`}
               </span>
             </div>
 
@@ -363,7 +398,9 @@ const MonthCalendar = memo(function MonthCalendar({
                     ? 'bg-[#FFF3E3] text-[#B85A1F] border-[#E8C59B]'
                     : 'bg-[#F5F1EA] text-[#5C554C] border-transparent'
                 }`}
-                aria-label="搜尋預約"
+                aria-label={mobileSearchOpen ? '收合搜尋' : searchQuery ? '展開已套用的搜尋' : '搜尋預約'}
+                aria-expanded={mobileSearchOpen}
+                aria-controls="calendar-search"
               >
                 <Search size={16} />
               </button>
@@ -397,22 +434,26 @@ const MonthCalendar = memo(function MonthCalendar({
           </div>
 
           {/* Search Bar: Always visible on Tablet/Desktop; clean collapsible on Phone */}
-          <div className={`${mobileSearchOpen || searchQuery ? 'block' : 'hidden'} sm:block relative w-full sm:w-56 xl:w-64`}>
+          <div className={`${mobileSearchOpen ? 'block' : 'hidden'} sm:block relative w-full sm:w-56 xl:w-64`}>
             <Search
               size={15}
               className="absolute left-3 top-1/2 -translate-y-1/2 text-[#9A9085] pointer-events-none"
             />
             <input
+              ref={searchRef}
+              id="calendar-search"
+              name="bookingSearch"
+              aria-label="搜尋借用人、用途、場地"
               type="text"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="搜尋借用人、用途、場地..."
+              placeholder="搜尋借用人、用途、場地…"
               className="w-full pl-9 pr-8 py-2 rounded-xl bg-[#FAF8F4] border border-[#E6DFD3] focus:bg-white focus:border-[#B85A1F] focus:ring-2 focus:ring-[#B85A1F]/15 text-[16px] sm:text-sm text-[#1E1B18] placeholder:text-[#9A9085] outline-none transition"
             />
             {searchQuery && (
               <button
                 type="button"
-                onClick={() => onSearchChange('')}
+                onClick={() => { onSearchChange(''); searchRef.current?.focus(); }}
                 className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#8A8177] hover:text-[#1E1B18] cursor-pointer"
                 aria-label="清除搜尋"
               >
@@ -427,7 +468,8 @@ const MonthCalendar = memo(function MonthCalendar({
           <button
             type="button"
             onClick={onSelectAllVenues}
-            className={`px-3 py-1.5 sm:py-1 rounded-full text-xs sm:text-[11px] font-semibold whitespace-nowrap transition border shrink-0 snap-start cursor-pointer ${
+            aria-pressed={isAllVenuesSelected}
+            className={`px-3 py-1.5 sm:py-1 rounded-full text-xs sm:text-[11px] font-semibold whitespace-nowrap motion-safe:transition-transform motion-safe:active:scale-[0.98] border shrink-0 snap-start cursor-pointer ${
               isAllVenuesSelected
                 ? 'bg-[#1E1B18] text-[#FAF8F4] border-[#1E1B18]'
                 : 'bg-white text-[#6E665C] border-[#E0D8CC] hover:bg-[#F5F1EA]'
@@ -444,7 +486,8 @@ const MonthCalendar = memo(function MonthCalendar({
                 key={venue}
                 type="button"
                 onClick={() => onToggleVenue(venue)}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 sm:py-1 rounded-full text-xs sm:text-[11px] font-semibold whitespace-nowrap transition border shrink-0 snap-start cursor-pointer ${
+                aria-pressed={isSelected && !isAllVenuesSelected}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 sm:py-1 rounded-full text-xs sm:text-[11px] font-semibold whitespace-nowrap motion-safe:transition-transform motion-safe:active:scale-[0.98] border shrink-0 snap-start cursor-pointer ${
                   isSelected && !isAllVenuesSelected
                     ? `${style.pillActive} shadow-2xs`
                     : isSelected
@@ -468,7 +511,7 @@ const MonthCalendar = memo(function MonthCalendar({
           onTouchCancel={() => {
             swipeStartRef.current = null;
           }}
-          className="touch-pan-y select-none"
+          className="[touch-action:pan-y_pinch-zoom] select-none"
         >
           <div className="rounded-2xl overflow-hidden border border-[#EAE3D8] bg-[#EAE3D8]">
             <div className="grid grid-cols-7 gap-px">
@@ -484,15 +527,7 @@ const MonthCalendar = memo(function MonthCalendar({
               ))}
             </div>
 
-            <AnimatePresence mode="wait" initial={false}>
-              <motion.div
-                key={monthKey}
-                initial={{ opacity: 0, x: monthDirection * 22 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: monthDirection * -22 }}
-                transition={{ duration: 0.18, ease: 'easeOut' }}
-                className="grid grid-cols-7 gap-px mt-px"
-              >
+              <div ref={gridRef} className="grid grid-cols-7 gap-px mt-px">
                 {Array.from({ length: firstDayOfMonth }).map((_, idx) => (
                   <div
                     key={`pad-${idx}`}
@@ -509,11 +544,18 @@ const MonthCalendar = memo(function MonthCalendar({
                   const isPast = dateStr < todayStr;
 
                   return (
-                    <div
+                    <button
                       key={dateStr}
+                      type="button"
+                      data-date={dateStr}
+                      tabIndex={isSelected ? 0 : -1}
+                      aria-pressed={isSelected}
+                      aria-current={isToday ? 'date' : undefined}
+                      aria-label={`${year}年${formatDateShort(dateStr)}${isDataUnavailable || isInitialLoading ? '' : `，${dayBookings.length} 筆預約`}`}
+                      onKeyDown={(event) => handleDayKey(event, dateStr)}
                       onClick={() => handleDateCellClick(dateStr)}
                       onContextMenu={(e) => onContextMenuDate(e, dateStr)}
-                      className={`min-h-[72px] sm:min-h-[84px] lg:min-h-[92px] p-0.5 sm:p-1.5 transition-colors cursor-pointer relative flex flex-col active:bg-[#FFF3E3] ${
+                      className={`min-w-0 text-left focus-visible:z-10 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[#8E4716] min-h-[72px] sm:min-h-[84px] lg:min-h-[92px] p-0.5 sm:p-1.5 transition-colors cursor-pointer relative flex flex-col active:bg-[#FFF3E3] ${
                         isSelected ? 'bg-[#FFF8F0]' : 'bg-white hover:bg-[#FBF9F5]'
                       }`}
                     >
@@ -527,7 +569,7 @@ const MonthCalendar = memo(function MonthCalendar({
                       )}
 
                       {/* Day Number */}
-                      <div className="flex items-center justify-center sm:justify-end mb-0.5 sm:mb-1">
+                      <span className="flex items-center justify-center sm:justify-end mb-0.5 sm:mb-1">
                         <span
                           className={`inline-flex items-center justify-center w-5 h-5 sm:w-6 sm:h-6 rounded-full text-[11px] sm:text-xs font-semibold tabular-nums transition-colors ${
                             isToday
@@ -541,19 +583,19 @@ const MonthCalendar = memo(function MonthCalendar({
                         >
                           {day}
                         </span>
-                      </div>
+                      </span>
 
                       {/* Phone: Readable Mini Color-Coded Event Labels (no mystery dots!) */}
-                      <div className="flex sm:hidden flex-col gap-[2px] flex-1 overflow-hidden w-full">
+                      <span className="flex sm:hidden flex-col gap-[2px] flex-1 overflow-hidden w-full">
                         {dayBookings.slice(0, 3).map((b) => {
                           const style = getBookingStyle(b);
                           return (
-                            <div
+                            <span
                               key={b.id}
                               className={`w-full px-1 py-[1px] rounded-[4px] text-[9.5px] leading-[1.25] font-semibold truncate text-center ${style.chip}`}
                             >
                               {getMobileEventLabel(b)}
-                            </div>
+                            </span>
                           );
                         })}
                         {dayBookings.length > 3 && (
@@ -561,23 +603,23 @@ const MonthCalendar = memo(function MonthCalendar({
                             +{dayBookings.length - 3}
                           </span>
                         )}
-                      </div>
+                      </span>
 
                       {/* Tablet & Desktop: Clean Mini Event Pills with Start Time */}
-                      <div className="hidden sm:flex flex-col gap-0.5 flex-1 overflow-hidden">
+                      <span className="hidden sm:flex flex-col gap-0.5 flex-1 overflow-hidden">
                         {dayBookings.slice(0, 3).map((b) => {
                           const style = getBookingStyle(b);
-                          const churchWide = isChurchWideBooking(b);
+                          const churchWide = isChurchWideBookingType(getBookingType(b));
                           const label = churchWide ? b.purpose || '全教會' : b.venue;
                           return (
-                            <div
+                            <span
                               key={b.id}
                               title={`${b.startTime}–${b.endTime} ${getBookingVenueLabel(b)} · ${b.borrower} (${b.purpose})`}
                               className={`px-1 py-0.5 rounded-[5px] text-[10px] font-medium truncate leading-tight flex items-center gap-1 ${style.chip}`}
                             >
                               <span className="tabular-nums text-[9px] opacity-75 shrink-0">{b.startTime}</span>
                               <span className="truncate font-semibold">{label}</span>
-                            </div>
+                            </span>
                           );
                         })}
                         {dayBookings.length > 3 && (
@@ -585,12 +627,11 @@ const MonthCalendar = memo(function MonthCalendar({
                             +{dayBookings.length - 3} 筆
                           </span>
                         )}
-                      </div>
-                    </div>
+                      </span>
+                    </button>
                   );
                 })}
-              </motion.div>
-            </AnimatePresence>
+              </div>
           </div>
 
           {/* Mobile / Tablet Portrait: Compact 1-Line Selected Day Trigger (Zero Back-and-Forth Scrolling!) */}
@@ -610,7 +651,7 @@ const MonthCalendar = memo(function MonthCalendar({
                   </span>
                 )}
                 <span className="text-xs text-[#7A7167] tabular-nums truncate">
-                  · 共 {selectedDateBookings.length} 筆預約
+                  · {dayCountLabel}
                 </span>
               </div>
               <span className="inline-flex items-center gap-0.5 text-xs font-bold text-[#B85A1F] shrink-0">
@@ -627,7 +668,7 @@ const MonthCalendar = memo(function MonthCalendar({
         </div>
       </div>
 
-      {/* RIGHT (Tablet Landscape / Desktop >= 1024px): Sticky Date Detail Panel (No Duplicate Booking Button!) */}
+      {/* Desktop day agenda */}
       <div className="hidden lg:block bg-white rounded-3xl border border-[#E8E1D6] shadow-[0_4px_20px_rgba(30,27,24,0.04)] p-5 lg:sticky lg:top-20">
         {/* Date Header + Quick Prev/Next Day Stepper */}
         <div className="flex items-center justify-between gap-2 pb-3.5 mb-3.5 border-b border-[#F2ECE3]">
@@ -663,56 +704,63 @@ const MonthCalendar = memo(function MonthCalendar({
                 )}
               </div>
               <p className="text-[11px] text-[#8A8177] tabular-nums">
-                共 {selectedDateBookings.length} 筆預約
+                {dayCountLabel}
               </p>
             </div>
           </div>
 
-          {clipboardBooking && (
-            <button
-              type="button"
-              onClick={() => onPasteToDate(selectedDateStr)}
-              className="inline-flex items-center gap-1 px-2.5 h-9 rounded-xl text-xs font-semibold text-[#8E4716] bg-[#FFF3E3] hover:bg-[#FDE6CA] border border-[#E8C59B] active:scale-95 transition shrink-0 cursor-pointer"
-              title="貼上複製的預約到此日"
-            >
-              <ClipboardPaste size={14} />
-              <span>貼上</span>
-            </button>
-          )}
+          <div className="flex shrink-0 gap-1.5">
+            {canBookDay && clipboardBooking && (
+              <button
+                type="button"
+                onClick={() => onPasteToDate(selectedDateStr)}
+                className="inline-flex items-center gap-1 px-2.5 h-9 rounded-xl text-xs font-semibold text-[#8E4716] bg-[#FFF3E3] hover:bg-[#FDE6CA] border border-[#E8C59B] active:scale-95 transition shrink-0 cursor-pointer"
+                title="貼上複製的預約到此日"
+              >
+                <ClipboardPaste size={14} />
+                <span>貼上</span>
+              </button>
+            )}
+            {canBookDay && (
+              <button
+                type="button"
+                onClick={() => onNewBooking(selectedDateStr)}
+                aria-label={`新增 ${formatDateShort(selectedDateStr)} 預約`}
+                className="inline-flex h-9 items-center gap-1 rounded-xl bg-[#B85A1F] px-3 text-xs font-semibold text-white hover:bg-[#9E4B18] cursor-pointer"
+              >
+                <Plus size={14} aria-hidden="true" /> 新增
+              </button>
+            )}
+          </div>
         </div>
 
         {renderAgendaContent(false)}
       </div>
 
       {/* MOBILE / TABLET PORTRAIT (< 1024px): Instant Slide-Up Day Agenda Bottom Sheet */}
-      <AnimatePresence>
-        {mobileSheetOpen && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.16 }}
-            onClick={() => setMobileSheetOpen(false)}
-            className="lg:hidden fixed inset-0 z-40 bg-[#1E1B18]/45 backdrop-blur-[2px] flex items-end justify-center"
-          >
-            <motion.div
-              initial={{ y: '100%' }}
-              animate={{ y: 0 }}
-              exit={{ y: '100%' }}
-              transition={{ type: 'spring', stiffness: 420, damping: 38 }}
-              onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-xl bg-white rounded-t-3xl border-t border-[#E8E1D6] shadow-2xl flex flex-col max-h-[78dvh] overflow-hidden"
-            >
+      {mobileSheetOpen && (
+        <motion.dialog
+          ref={sheetRef}
+          aria-label="當日預約詳情"
+          onCancel={(event) => { event.preventDefault(); closeMobileSheet(); }}
+          onClick={(event) => { if (event.target === event.currentTarget) closeMobileSheet(); }}
+          initial={{ y: 24, opacity: 0 }}
+          animate={{ y: 0, opacity: 1 }}
+          transition={{ duration: 0.16, ease: 'easeOut' }}
+          className="fixed inset-x-0 top-auto bottom-0 mx-auto my-0 max-h-[78dvh] w-full max-w-xl overflow-hidden rounded-t-3xl border-t border-[#E8E1D6] bg-white text-[#1E1B18] shadow-2xl backdrop:bg-[#1E1B18]/45 backdrop:backdrop-blur-[2px] lg:hidden"
+        >
+          <div className="flex max-h-[78dvh] flex-col">
               {/* Drag Handle + Header (Swipe down to dismiss cleanly) */}
               <div
                 onTouchStart={(e) => {
                   sheetDragStartYRef.current = e.changedTouches[0].clientY;
                 }}
+                onTouchCancel={() => { sheetDragStartYRef.current = null; }}
                 onTouchEnd={(e) => {
                   const startY = sheetDragStartYRef.current;
                   sheetDragStartYRef.current = null;
                   if (startY !== null && e.changedTouches[0].clientY - startY > 55) {
-                    setMobileSheetOpen(false);
+                    closeMobileSheet();
                   }
                 }}
                 className="px-4 pt-2.5 pb-3 border-b border-[#F2ECE3] bg-[#FAF8F4]/90 shrink-0"
@@ -750,14 +798,14 @@ const MonthCalendar = memo(function MonthCalendar({
                         )}
                       </div>
                       <p className="text-[11px] text-[#8A8177] tabular-nums">
-                        共 {selectedDateBookings.length} 筆預約
+                        {dayCountLabel}
                       </p>
                     </div>
                   </div>
 
                   <button
                     type="button"
-                    onClick={() => setMobileSheetOpen(false)}
+                    onClick={closeMobileSheet}
                     className="w-8 h-8 rounded-full bg-white border border-[#E6DFD3] text-[#6E665C] flex items-center justify-center active:scale-95 transition shrink-0 cursor-pointer"
                     aria-label="關閉當日詳情"
                   >
@@ -767,16 +815,17 @@ const MonthCalendar = memo(function MonthCalendar({
               </div>
 
               {/* Scrollable Day Agenda List */}
-              <div className="p-4 overflow-y-auto custom-scrollbar flex-1">
+              <div className="p-4 overflow-y-auto overscroll-contain custom-scrollbar flex-1">
                 {renderAgendaContent(true)}
               </div>
 
               {/* Single Focused Action Footer (Bottom nav is covered by sheet, so strictly ONE booking CTA!) */}
-              <div className="px-4 py-3 pb-safe border-t border-[#F0EAE0] bg-[#FAF8F4] flex items-center gap-2 shrink-0">
+              {canBookDay && (
+                <div className="px-4 py-3 pb-safe border-t border-[#F0EAE0] bg-[#FAF8F4] flex items-center gap-2 shrink-0">
                 {clipboardBooking && (
                   <button
                     type="button"
-                    onClick={() => onPasteToDate(selectedDateStr)}
+                    onClick={() => { closeMobileSheet(); onPasteToDate(selectedDateStr); }}
                     className="inline-flex items-center justify-center gap-1.5 px-3.5 h-11 rounded-2xl text-xs font-bold text-[#8E4716] bg-[#FFF3E3] border border-[#E8C59B] active:scale-95 transition shrink-0 cursor-pointer"
                   >
                     <ClipboardPaste size={15} />
@@ -785,17 +834,17 @@ const MonthCalendar = memo(function MonthCalendar({
                 )}
                 <button
                   type="button"
-                  onClick={() => onNewBooking(selectedDateStr)}
+                  onClick={() => { closeMobileSheet(); onNewBooking(selectedDateStr); }}
                   className="flex-1 inline-flex items-center justify-center gap-1.5 h-11 rounded-2xl text-sm font-bold text-white bg-[#B85A1F] hover:bg-[#9E4B18] shadow-[0_4px_14px_rgba(184,90,31,0.28)] active:scale-[0.98] transition cursor-pointer"
                 >
                   <Plus size={16} />
                   <span>新增 {formatDateShort(selectedDateStr)} 預約</span>
                 </button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+                </div>
+              )}
+          </div>
+        </motion.dialog>
+      )}
     </div>
   );
 });
