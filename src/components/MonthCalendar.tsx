@@ -7,6 +7,7 @@ import {
   Clock,
   Copy,
   Edit2,
+  Eye,
   MapPin,
   Plus,
   Repeat,
@@ -52,6 +53,7 @@ interface MonthCalendarProps {
   onContextMenuDate: (event: React.MouseEvent<HTMLElement>, dateStr: string) => void;
   onNewBooking: (dateStr: string) => void;
   onEditBooking: (booking: Booking) => void;
+  canEditBooking?: (booking: Booking) => boolean;
   onCopyBooking: (booking: Booking) => void;
   onPasteToDate: (dateStr: string) => void;
 }
@@ -97,6 +99,7 @@ const MonthCalendar = memo(function MonthCalendar({
   onContextMenuDate,
   onNewBooking,
   onEditBooking,
+  canEditBooking,
   onCopyBooking,
   onPasteToDate,
 }: MonthCalendarProps) {
@@ -289,6 +292,8 @@ const MonthCalendar = memo(function MonthCalendar({
           {selectedDateBookings.map((b, idx) => {
             const style = getBookingStyle(b);
             const duration = formatDurationLabel(b.startTime, b.endTime);
+            const editable = canEditBooking?.(b) === true;
+            const action = editable ? '編輯' : '查看';
             const churchWide = isChurchWideBookingType(getBookingType(b));
             const venueLabel = churchWide && !isChurchWideBooking(b) ? '全教會活動（不封鎖場地）' : getBookingVenueLabel(b);
 
@@ -339,10 +344,10 @@ const MonthCalendar = memo(function MonthCalendar({
                         onEditBooking(b);
                       }}
                       className="grid size-10 sm:size-8 place-items-center rounded-lg bg-white/85 text-[#5C554C] hover:bg-white hover:text-[#B85A1F] cursor-pointer after:absolute after:inset-0 after:rounded-2xl focus-visible:after:outline-2 focus-visible:after:outline-[#B85A1F]"
-                      aria-label={`編輯 ${b.venue} ${b.startTime} ${b.borrower} 的預約`}
-                      title="編輯此預約"
+                      aria-label={`${action} ${b.venue} ${b.startTime} ${b.borrower} 的預約`}
+                      title={`${action}此預約`}
                     >
-                      <Edit2 size={14} aria-hidden="true" />
+                      {editable ? <Edit2 size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
                     </button>
                   </div>
                 </div>

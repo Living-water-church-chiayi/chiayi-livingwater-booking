@@ -108,6 +108,14 @@ npm test
 5. 若已有預約，表單會列出衝突時段。當天同一場地還有足夠長的空檔時，可以直接套用建議時間。送出時，系統會向雲端再次核對。
 6. 借用馬可餐廳成功後會顯示「使用後整理檢查表」及兩張現場照片。使用完畢時，從月曆打開該筆預約即可再看。
 
+### 誰能修改或刪除
+
+會友可以直接填表。首次送出時，網站會在瀏覽器建立並保存匿名借用身分。同一瀏覽器可以修改或刪除以該身分建立的預約。換裝置、清除網站資料或離開無痕模式後，如需取消原預約，可請全職同工代刪。共用同一個瀏覽器設定檔的人也會共用借用身分。
+
+舊版預約保留在月曆上，照常占用原時段。由於原系統只記錄共用訪客身分，這些預約供查看與同工單筆代刪。
+
+同工從預約詳情點「全職同工代刪」，填入自己的姓名並確認。依教會採用的姓名誠信制，系統核對五位全職同工的姓名名單，並將代刪時填寫的姓名記錄在後端。這個流程無法辨識填寫者是否為同名本人。
+
 ### 重複規則
 
 - 每天重複
@@ -150,9 +158,20 @@ npm test
 ## 部署與維護
 
 - 推送到 `main` 後，GitHub Actions 會執行 `npm ci`、型別檢查、測試和建置，全部通過才會更新 GitHub Pages。可在儲存庫 Actions 頁的「Deploy to GitHub Pages」查看結果。
-- 若需還原網站，可用 `git revert <commit>` 還原有問題的提交後推上 `main`。部署網站與變更 Firestore 資料是獨立操作。
-- 專案內的 Firestore 規則允許訪客新增、修改及刪除預約。時段衝突由前端讀取最新資料後再寫入，多台裝置同時送出時仍可能重疊。若改採個人或同工專屬編輯權限，需要一併調整登入流程與資料庫規則。
+- 預約由 Firebase callable `mutateBookings` 寫入。它在同一筆 Firestore 交易中核對身分、鎖定受影響的日期、檢查場地時段並寫入結果。相同請求重送會使用原交易結果。前端仍能公開讀取月曆。
+- 部署後端需使用具備此 Firebase 專案部署權限的帳號。啟用 Firebase Authentication 的匿名登入，保留長期使用的匿名帳號，再部署函式及 `firebase.json` 指定的具名資料庫規則。正式前端應在後端與規則就緒後才發佈。
+- 同工名單在 `functions/staff-names.json`，前後端共用。修改名單需同時發佈函式及網站。還原網站時應選用支援目前後端協定的版本。
 - 更新 Firebase 時可檢查 Firestore 的 Node.js 相依套件 `@grpc/grpc-js`。目前透過 `package.json` 的 `overrides` 指定修補版本，升級後可用 `npm audit` 驗證。
+
+本機可在 Node.js 22 以上、Java 21 以上執行完整的 Firebase 測試，資料只寫到本機模擬器。
+
+```bash
+npm ci
+npm ci --prefix functions
+npx --yes firebase-tools@15.37.0 emulators:exec --only auth,firestore,functions --project demo-booking-functions 'npm --prefix functions test && node --test tests/firebase-boundary.integration.mjs'
+```
+
+若要操作本機介面，可將 `emulators:exec` 改用 `emulators:start`，並在另一個終端機執行 `VITE_BOOKING_EMULATORS=true npm run dev`。
 
 ## 授權
 

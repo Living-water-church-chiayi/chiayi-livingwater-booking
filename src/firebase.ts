@@ -1,6 +1,8 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth } from 'firebase/auth';
+import { connectAuthEmulator, getAuth } from 'firebase/auth';
+import { connectFunctionsEmulator, getFunctions } from 'firebase/functions';
 import {
+  connectFirestoreEmulator,
   disableNetwork,
   enableNetwork,
   getFirestore,
@@ -12,8 +14,12 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
-const app = initializeApp(firebaseConfig);
+const localEmulators = import.meta.env.DEV && import.meta.env.VITE_BOOKING_EMULATORS === 'true';
+const app = initializeApp(localEmulators
+  ? { ...firebaseConfig, projectId: 'demo-booking-functions', apiKey: 'demo-booking-key', authDomain: 'localhost' }
+  : firebaseConfig);
 export const auth = getAuth(app);
+export const bookingFunctions = getFunctions(app, 'asia-northeast1');
 
 // Initialize Firestore with IndexedDB persistent cache + auto long-polling detection.
 // This specifically resolves iOS / Android standalone PWA WebKit hangs where HTTP/2 WebChannel streams freeze on resume.
@@ -47,6 +53,11 @@ function createResilientFirestore(): Firestore {
 }
 
 export const db = createResilientFirestore();
+if (localEmulators) {
+  connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
+  connectFirestoreEmulator(db, '127.0.0.1', 8086);
+  connectFunctionsEmulator(bookingFunctions, '127.0.0.1', 5001);
+}
 
 let networkResetInFlight: Promise<void> | null = null;
 

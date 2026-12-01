@@ -1211,6 +1211,11 @@ export default function BookingModal({
                       </div>
                     )}
 
+                    {!editingId && (
+                      <p className="text-xs leading-relaxed text-(--ink-secondary)">
+                        這筆預約可在目前瀏覽器修改或刪除。清除網站資料或改用其他裝置後，如需異動，請聯絡教會同工。
+                      </p>
+                    )}
                     {missingField === 'borrower' && (
                       <p id="booking-borrower-error" role="alert" className="text-xs font-semibold text-[#9A2B2B]">
                         請填寫借用人或單位名稱。

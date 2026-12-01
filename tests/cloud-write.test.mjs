@@ -1,25 +1,40 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { withWriteTimeout } from '../src/utils/cloudWrite.ts';
+import { replayableBookingChange } from '../src/utils/cloudWrite.ts';
 
-test('a timed-out write cannot be resubmitted before the SDK reports its outcome', async () => {
-  for (const succeeds of [true, false]) {
-    let settle;
-    let lateSuccesses = 0;
-    const original = new Promise((resolve, reject) => {
-      settle = () => succeeds ? resolve() : reject(new Error('rejected by server'));
-    });
-    await assert.rejects(
-      withWriteTimeout(() => original, { timeoutMs: 5, onLateSuccess: () => { lateSuccesses++; } }),
-      /WRITE_TIMEOUT/,
-    );
-    let retries = 0;
-    const retry = async () => ++retries;
-    await assert.rejects(withWriteTimeout(retry), /WRITE_UNCONFIRMED/);
-    assert.equal(retries, 0);
-    settle();
-    await original.catch(() => {});
-    assert.equal(lateSuccesses, succeeds ? 1 : 0);
-    assert.equal(await withWriteTimeout(retry), 1);
-  }
+test('a lost response replays the same request and document IDs without rebuilding the series', async () => {
+  const intent = ['save', { venue: '馬可餐廳', date: '2030-07-28' }];
+  const original = [{ action: 'create', id: crypto.randomUUID(), data: { venue: '馬可餐廳' } }];
+  const attempts = [];
+  let builds = 0;
+  const build = async () => { builds++; return original; };
+  const loseResponse = async (request) => {
+    attempts.push(request);
+    throw Object.assign(new Error('response lost'), { code: 'functions/unavailable' });
+  };
+  await assert.rejects(replayableBookingChange('guest-a', intent, build, loseResponse));
+  const result = await replayableBookingChange('guest-a', intent, build, async (request) => { attempts.push(request); });
+  assert.equal(builds, 1);
+  assert.deepEqual(attempts[0], attempts[1]);
+  assert.deepEqual(result, original);
+  await replayableBookingChange('guest-a', intent, build, async (request) => { attempts.push(request); });
+  assert.equal(builds, 2);
+  assert.notEqual(attempts[1].requestId, attempts[2].requestId);
+});
+
+test('two guests have separate pending requests and definitive rejections are discarded', async () => {
+  const ids = [];
+  const intent = ['delete', 'old-booking', false, '甲同工'];
+  const build = async () => [{ action: 'delete', id: 'old-booking' }];
+  const fail = (code) => async (request) => {
+    assert.equal(request.staffName, '甲同工');
+    ids.push(request.requestId);
+    throw Object.assign(new Error(code), { code });
+  };
+  await assert.rejects(replayableBookingChange('guest-a', intent, build, fail('functions/deadline-exceeded'), '甲同工'));
+  await assert.rejects(replayableBookingChange('guest-b', intent, build, fail('functions/permission-denied'), '甲同工'));
+  await assert.rejects(replayableBookingChange('guest-b', intent, build, fail('functions/permission-denied'), '甲同工'));
+  await replayableBookingChange('guest-a', intent, build, async (request) => ids.push(request.requestId), '甲同工');
+  assert.equal(ids[0], ids[3]);
+  assert.equal(new Set(ids).size, 3);
 });

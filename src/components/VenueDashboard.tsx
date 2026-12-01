@@ -23,6 +23,7 @@ interface VenueDashboardProps {
   isDataUnavailable?: boolean;
   onQuickBook: (venue: string) => void;
   onEditBooking: (booking: Booking) => void;
+  canEditBooking?: (booking: Booking) => boolean;
   onCopyBooking: (booking: Booking) => void;
 }
 
@@ -45,7 +46,9 @@ const VenueDashboard = memo(function VenueDashboard({
   isDataUnavailable = false,
   onQuickBook,
   onEditBooking,
+  canEditBooking,
 }: VenueDashboardProps) {
+  const bookingAction = (booking: Booking) => canEditBooking?.(booking) ? '編輯此預約' : '查看預約詳情';
   const [now, setNow] = useState(() => new Date());
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
 
@@ -140,6 +143,7 @@ const VenueDashboard = memo(function VenueDashboard({
                     key={b.id}
                     type="button"
                     onClick={() => onEditBooking(b)}
+                    title={bookingAction(b)}
                     className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-xs font-semibold transition-colors cursor-pointer ${getBookingStyle(b).card}`}
                   >
                     <span>{isChurchWideBooking(b) ? '全教會' : '全教會活動（不封鎖場地）'}</span>
@@ -227,7 +231,7 @@ const VenueDashboard = memo(function VenueDashboard({
                     </h3>
                   </div>
                   {busySchedules.length > 0 && (
-                    <span className="text-[11px] text-[#9A9085]">點擊卡片可檢視或編輯</span>
+                    <span className="text-[11px] text-[#9A9085]">點選卡片查看預約</span>
                   )}
                 </div>
 
@@ -259,6 +263,7 @@ const VenueDashboard = memo(function VenueDashboard({
                           whileHover={{ y: -1 }}
                           whileTap={{ scale: 0.99 }}
                           onClick={() => onEditBooking(active)}
+                          title={bookingAction(active)}
                           className="text-left bg-white rounded-2xl border border-[#E8E1D6] hover:border-[#D7C7B2] p-4 shadow-[0_2px_10px_rgba(30,27,24,0.03)] transition cursor-pointer overflow-hidden flex flex-col gap-2.5"
                         >
                           {/* Row 1: Venue Name + Live Time & Remaining */}
@@ -359,7 +364,7 @@ const VenueDashboard = memo(function VenueDashboard({
                                 type="button"
                                 onClick={() => onEditBooking(next)}
                                 className="mt-1 text-left text-xs text-[#7A7167] hover:text-[#B85A1F] transition truncate block max-w-full cursor-pointer pl-4"
-                                title="點擊檢視或編輯此預約"
+                                title={bookingAction(next)}
                               >
                                 <span
                                   className={`tabular-nums font-semibold ${

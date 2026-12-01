@@ -1,41 +1,66 @@
-// A UI timeout does not cancel a Firestore write. Keep that write accounted for
-// until the SDK reports its outcome, even if the form closes in the meantime.
-let unconfirmedWrites = 0;
+import type { BookingFormData } from '../types';
 
-export async function withWriteTimeout<T>(
-  start: () => Promise<T>,
-  { timeoutMs = 12_000, onLateSuccess }: { timeoutMs?: number; onLateSuccess?: () => void } = {},
-): Promise<T> {
-  if (unconfirmedWrites > 0) throw new Error('WRITE_UNCONFIRMED');
-  const write = start();
-  let timedOut = false;
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      timedOut = true;
-      unconfirmedWrites++;
-      reject(new Error('WRITE_TIMEOUT'));
-    }, timeoutMs);
-    write.then(
-      (value) => {
-        clearTimeout(timer);
-        if (timedOut) {
-          unconfirmedWrites--;
-          onLateSuccess?.();
-        }
-        resolve(value);
-      },
-      (error) => {
-        clearTimeout(timer);
-        if (timedOut) unconfirmedWrites--;
-        reject(error);
-      },
-    );
-  });
+export type BookingData = BookingFormData & { groupId: string | null };
+export type BookingWrite =
+  | { action: 'create' | 'update'; id: string; data: BookingData }
+  | { action: 'delete'; id: string };
+
+export interface MutationRequest {
+  requestId: string;
+  writes: BookingWrite[];
+  staffName?: string;
 }
 
-export function writeErrorMessage(error: unknown, timedOut: string, fallback: string) {
-  if (error instanceof Error && error.message === 'WRITE_UNCONFIRMED') {
-    return '上一筆異動仍在等候雲端回覆，請稍候再查看月曆。';
+const pending = new Map<string, MutationRequest>();
+
+function readPending(key: string): MutationRequest | undefined {
+  if (pending.has(key)) return pending.get(key);
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(key) || 'null');
+    if (typeof saved?.requestId === 'string' && Array.isArray(saved.writes)) return saved;
+  } catch { /* Storage is optional in private browsing. */ }
+}
+
+function remember(key: string, request: MutationRequest | null) {
+  if (request) pending.set(key, request);
+  else pending.delete(key);
+  try {
+    if (request) sessionStorage.setItem(key, JSON.stringify(request));
+    else sessionStorage.removeItem(key);
+  } catch { /* Keep the in-memory copy available for this page. */ }
+}
+
+export function errorCode(error: unknown): string {
+  return typeof error === 'object' && error !== null && 'code' in error
+    ? String(error.code).replace(/^functions\//, '')
+    : '';
+}
+
+export const uncertainCodes = new Set(['internal', 'unknown', 'unavailable', 'cancelled', 'deadline-exceeded', '']);
+
+export async function replayableBookingChange(
+  uid: string,
+  intent: readonly unknown[],
+  build: (uid: string) => Promise<BookingWrite[]>,
+  send: (request: MutationRequest) => Promise<unknown>,
+  staffName?: string,
+): Promise<readonly BookingWrite[]> {
+  // A retry after a lost response, including after a reload, must replay the
+  // identical request ID, document IDs and data before recomputing from the calendar.
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(intent)));
+  const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  const key = 'chiayi-livingwater-booking:mutation:' + uid + ':' + hash;
+  let request = readPending(key);
+  if (!request) {
+    request = { requestId: crypto.randomUUID(), writes: await build(uid), ...(staffName ? { staffName } : {}) };
+    remember(key, request);
   }
-  return error instanceof Error && error.message === 'WRITE_TIMEOUT' ? timedOut : fallback;
+  try {
+    await send(request);
+    remember(key, null);
+    return request.writes;
+  } catch (error) {
+    if (!uncertainCodes.has(errorCode(error))) remember(key, null);
+    throw error;
+  }
 }
