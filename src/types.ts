@@ -12,6 +12,7 @@ export interface Booking {
   borrower: string;
   purpose: string;
   uid: string;
+  ownerUid?: string;
   authorName?: string;
   createdAt?: unknown;
   groupId?: string | null;

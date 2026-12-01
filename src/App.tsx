@@ -11,28 +11,14 @@ import {
   ClipboardPaste,
   Copy,
   LayoutDashboard,
-  LogIn,
-  LogOut,
   Plus,
   RefreshCw,
-  Trash2,
   WifiOff,
   X,
 } from 'lucide-react';
 import { motion, AnimatePresence, MotionConfig } from 'motion/react';
-import {
-  addDoc,
-  collection,
-  deleteDoc,
-  doc,
-  getDocsFromServer,
-  serverTimestamp,
-  writeBatch,
-} from 'firebase/firestore';
 import BookingModal from './components/BookingModal';
 import {
-  AdminLoginModal,
-  ClearAllConfirmModal,
   DeleteConfirmModal,
   SeriesConfirmModal,
 } from './components/Dialogs';
@@ -40,8 +26,6 @@ import MarkRestaurantChecklist from './components/MarkRestaurantChecklist';
 import MonthCalendar from './components/MonthCalendar';
 import VenueDashboard from './components/VenueDashboard';
 import {
-  ADMIN_PASSWORD,
-  ADMIN_SESSION_KEY,
   CHURCH_WIDE_TYPE_DEFAULT_PURPOSE,
   CHURCH_WIDE_VENUE,
   LATEST_START_TIME,
@@ -50,7 +34,8 @@ import {
   MIN_BOOKING_TIME,
   VENUES,
 } from './constants';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { BookingDetails } from './components/BookingDetails';
+import { useBookingIdentity } from './hooks/useBookingIdentity';
 import { useBookingsSync } from './hooks/useBookingsSync';
 import type {
   Booking,
@@ -63,7 +48,6 @@ import {
   addDaysToDateStr,
   getBookingType,
   getBookingVenueLabel,
-  getConflictingBookings,
   getCurrentTimeStr,
   getEndTimeAfterMinutes,
   getEndTimeOneHourLater,
@@ -72,7 +56,6 @@ import {
   getRepeatLimitDate,
   getTodayStr,
   getVenuesSortedByPopularity,
-  isChurchWideBooking,
   isChurchWideBookingType,
   matchesRepeatPattern,
   normalizeTimeInput,
@@ -80,7 +63,7 @@ import {
   timeToMinutes,
 } from './utils/bookingUtils';
 
-import { withWriteTimeout, writeErrorMessage } from './utils/cloudWrite';
+import { bookingMutationMessage, commitBookingChange, type BookingData, type BookingWrite } from './utils/bookingMutations';
 
 export default function App() {
   return (
@@ -95,15 +78,11 @@ const ALL_VENUES_LIST: string[] = [...VENUES];
 function AppContent() {
   const { bookings, syncStatus, lastSyncedAt, hasHydratedCache, refreshNow, fetchFreshBookings } = useBookingsSync();
 
-  const [isAdminAuthenticated, setIsAdminAuthenticated] = useState<boolean>(() => {
-    try {
-      return window.sessionStorage.getItem(ADMIN_SESSION_KEY) === '1';
-    } catch {
-      return false;
-    }
-  });
-  const [adminLoginOpen, setAdminLoginOpen] = useState(false);
-  const [clearAllOpen, setClearAllOpen] = useState(false);
+  const identity = useBookingIdentity();
+  const canEditBooking = useCallback(
+    (booking: Booking) => Boolean(identity.user?.uid && identity.user.uid === booking.ownerUid),
+    [identity.user?.uid]
+  );
 
   const [activeTab, setActiveTab] = useState<'dashboard' | 'calendar'>('calendar');
   const [currentDate, setCurrentDate] = useState(() => new Date());
@@ -144,7 +123,9 @@ function AppContent() {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [isClearing, setIsClearing] = useState(false);
+  const [openedBooking, setOpenedBooking] = useState<Booking | null>(null);
+  const currentBooking = editingId ? bookings.find((b) => b.id === editingId) || openedBooking : null;
+  const readOnlyBooking = isModalOpen && currentBooking && !canEditBooking(currentBooking) ? currentBooking : null;
   const [restaurantChecklist, setRestaurantChecklist] = useState<{
     bookingMessage: string;
     returnFocus: Element | null;
@@ -162,8 +143,8 @@ function AppContent() {
     isOpen: boolean;
     booking: Booking | null;
     applyToFuture: boolean;
-    deleterName: string;
-  }>({ isOpen: false, booking: null, applyToFuture: false, deleterName: '' });
+    staffName?: string;
+  }>({ isOpen: false, booking: null, applyToFuture: false });
 
   const [calendarContextMenu, setCalendarContextMenu] = useState<CalendarContextMenuState | null>(null);
   const [clipboardBooking, setClipboardBooking] = useState<Booking | null>(null);
@@ -213,9 +194,7 @@ function AppContent() {
     isModalOpen ||
     restaurantChecklist !== null ||
     seriesConfirmModal.isOpen ||
-    deleteConfirmModal.isOpen ||
-    adminLoginOpen ||
-    clearAllOpen;
+    deleteConfirmModal.isOpen;
 
   useEffect(() => {
     if (anyModalOpen) {
@@ -357,9 +336,10 @@ function AppContent() {
       if (specificDate) setSelectedDateStr(specificDate);
 
       if (isEditing && typeof venueOrBooking === 'object') {
+        setOpenedBooking(venueOrBooking);
         const sameSeriesBookings = venueOrBooking.groupId
           ? bookings
-              .filter((b) => b.groupId === venueOrBooking.groupId)
+              .filter((b) => b.groupId === venueOrBooking.groupId && b.ownerUid === venueOrBooking.ownerUid)
               .sort((a, b) =>
                 a.date !== b.date
                   ? a.date.localeCompare(b.date)
@@ -415,6 +395,7 @@ function AppContent() {
         });
         setEditingId(venueOrBooking.id);
       } else {
+        setOpenedBooking(null);
         const todayStr = getTodayStr();
         const nowTime = getCurrentTimeStr();
         const requestedDate = specificDate || selectedDateStr || todayStr;
@@ -445,63 +426,6 @@ function AppContent() {
     },
     [bookings, selectedDateStr, selectedVenues]
   );
-
-  // Admin auth
-  const handleAdminButtonClick = () => {
-    if (isAdminAuthenticated) {
-      setIsAdminAuthenticated(false);
-      try {
-        window.sessionStorage.removeItem(ADMIN_SESSION_KEY);
-      } catch {
-        // ignore
-      }
-      showToast('已登出管理模式');
-    } else {
-      setAdminLoginOpen(true);
-    }
-  };
-
-  const verifyAdminPassword = (input: string): boolean => {
-    if (input === ADMIN_PASSWORD) {
-      setIsAdminAuthenticated(true);
-      try {
-        window.sessionStorage.setItem(ADMIN_SESSION_KEY, '1');
-      } catch {
-        // ignore
-      }
-      showToast('管理模式已啟用');
-      return true;
-    }
-    return false;
-  };
-
-  const executeClearAllBookings = async () => {
-    try {
-      setIsClearing(true);
-      const snapshot = await getDocsFromServer(collection(db, 'bookings'));
-      const docs = snapshot.docs;
-      if (docs.length === 0) {
-        showToast('目前沒有任何預約可供清空。', 'error');
-        setClearAllOpen(false);
-        return;
-      }
-
-      const batchSize = 450;
-      for (let i = 0; i < docs.length; i += batchSize) {
-        const batch = writeBatch(db);
-        docs.slice(i, i + batchSize).forEach((d) => batch.delete(d.ref));
-        await withWriteTimeout(() => batch.commit(), { timeoutMs: 15_000 });
-      }
-
-      setClearAllOpen(false);
-      showToast(`已清空 ${docs.length} 筆預約`);
-    } catch (error) {
-      console.error(error);
-      showToast(writeErrorMessage(error, '部分異動仍在等候雲端確認，請稍候查看剩餘預約。', '清空失敗，請重新整理後確認剩餘預約。'), 'error');
-    } finally {
-      setIsClearing(false);
-    }
-  };
 
   // Venue Filter
   const toggleVenueFilter = useCallback((venue: string) => {
@@ -543,69 +467,36 @@ function AppContent() {
       const bookingType = getBookingType(clipboardBooking);
       pasteInFlightRef.current = true;
       try {
-        const liveBookings = await fetchFreshBookings();
-        const conflicts = getConflictingBookings(
-          liveBookings,
-          {
-            bookingType,
-            venue: clipboardBooking.venue,
-            date: dateStr,
-            startTime: clipboardBooking.startTime,
-            endTime: clipboardBooking.endTime,
-            purpose: clipboardBooking.purpose,
-          },
-          null
-        );
-
-        if (conflicts.length > 0) {
-          const churchWideConflict = conflicts.find(isChurchWideBooking);
-          showToast(
-            churchWideConflict
-              ? `貼上失敗：${dateStr} 有全教會封鎖時段！`
-              : `貼上失敗：${dateStr} 的時段已有衝突！`,
-            'error'
-          );
-          return;
-        }
-
-        const { id: _id, groupId: _groupId, ...data } = clipboardBooking;
-        const notifyPasted = () => {
-          const bookingMessage = `已貼上預約至 ${dateStr}`;
-          if (bookingType === 'standard' && data.venue === MARK_RESTAURANT_VENUE) {
-            openRestaurantChecklist(bookingMessage, returnFocus);
-          } else {
-            showToast(bookingMessage);
-          }
+        const data: BookingData = {
+          bookingType,
+          venue: clipboardBooking.venue,
+          date: dateStr,
+          startTime: clipboardBooking.startTime,
+          endTime: clipboardBooking.endTime,
+          borrower: clipboardBooking.borrower.trim(),
+          purpose: clipboardBooking.purpose.trim(),
+          groupId: null,
+          repeat: 'none',
+          repeatUntil: dateStr,
+          repeatForever: false,
         };
-        await withWriteTimeout(
-          () => addDoc(collection(db, 'bookings'), {
-            ...data,
-            borrower: data.borrower.trim(),
-            purpose: data.purpose.trim(),
-            date: dateStr,
-            groupId: null,
-            repeat: 'none',
-            repeatUntil: dateStr,
-            repeatForever: false,
-            uid: isAdminAuthenticated ? 'admin-password' : 'anonymous',
-            authorName: isAdminAuthenticated ? '管理員' : '訪客',
-            createdAt: serverTimestamp(),
-          }),
-          { onLateSuccess: notifyPasted },
-        );
-        notifyPasted();
-      } catch (error) {
-        showToast(writeErrorMessage(error, '貼上結果尚待雲端確認，請稍候查看目標日期。', '貼上失敗，請確認網路後再試！'), 'error');
-        try {
-          handleFirestoreError(error, OperationType.CREATE, 'bookings');
-        } catch {
-          // logged
+        await commitBookingChange(['paste', clipboardBooking.id, data], async () => [
+          { action: 'create', id: crypto.randomUUID(), data },
+        ]);
+        const message = `已貼上預約至 ${dateStr}`;
+        if (bookingType === 'standard' && data.venue === MARK_RESTAURANT_VENUE) {
+          openRestaurantChecklist(message, returnFocus);
+        } else {
+          showToast(message);
         }
+      } catch (error) {
+        showToast(bookingMutationMessage(error), 'error');
+        void refreshNow();
       } finally {
         pasteInFlightRef.current = false;
       }
     },
-    [clipboardBooking, fetchFreshBookings, isAdminAuthenticated, openRestaurantChecklist, showToast]
+    [clipboardBooking, openRestaurantChecklist, refreshNow, showToast]
   );
 
   // Submit & Repeat Write
@@ -615,190 +506,59 @@ function AppContent() {
     submitInFlightRef.current = true;
     try {
       setIsSubmitting(true);
-      const batch = writeBatch(db);
-
-      const liveBookings = await fetchFreshBookings();
-      const originalBooking = editingId
-        ? liveBookings.find((b) => b.id === editingId) || null
-        : null;
-
-      // Guard against concurrent deletion by another church member while editing
-      if (editingId && !originalBooking) {
-        showToast('這筆預約剛已被其他人刪除，畫面已同步更新。', 'error');
-        setIsModalOpen(false);
-        setEditingId(null);
-        setSeriesConfirmModal({ isOpen: false, action: null, booking: null });
-        return;
-      }
-
-      const deletedFutureIds = new Set<string>();
-      if (applyToFuture && originalBooking?.groupId) {
-        liveBookings
-          .filter(
-            (b) =>
-              b.groupId === originalBooking.groupId &&
-              b.date >= originalBooking.date &&
-              b.id !== editingId
-          )
-          .forEach((b) => deletedFutureIds.add(b.id));
-      }
-
-      const cleanFormData: BookingFormData = {
+      const cleanForm: BookingFormData = {
         ...formData,
         borrower: formData.borrower.trim(),
         purpose: formData.purpose.trim(),
       };
-
-      const checkConflict = (
-        date: string,
-        start: string,
-        end: string,
-        excludeId: string | null
-      ) =>
-        getConflictingBookings(
-          liveBookings,
-          {
-            bookingType: cleanFormData.bookingType,
-            venue: cleanFormData.venue,
-            date,
-            startTime: start,
-            endTime: end,
-            purpose: cleanFormData.purpose,
-          },
-          excludeId,
-          deletedFutureIds
-        );
-
-      const mainConflicts = checkConflict(
-        cleanFormData.date,
-        cleanFormData.startTime,
-        cleanFormData.endTime,
-        editingId
-      );
-      if (mainConflicts.length > 0) {
-        const churchWideConflict = mainConflicts.find(isChurchWideBooking);
-        showToast(
-          churchWideConflict
-            ? `預約失敗：${cleanFormData.date} 有全教會封鎖時段，全空間暫停借用！`
-            : `預約失敗：${cleanFormData.date} 的時段已有衝突！`,
-          'error'
-        );
-        return;
-      }
-
-      let currentGroupId = originalBooking?.groupId || null;
-      if (applyToFuture && cleanFormData.repeat === 'none') {
-        // Detach cleanly when user converts a series into a single non-repeating booking
-        currentGroupId = null;
-      } else if (!currentGroupId && cleanFormData.repeat !== 'none') {
-        currentGroupId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-      }
-
-      const newBookingsData: Omit<Booking, 'id'>[] = [];
-      if (cleanFormData.repeat !== 'none' && (!editingId || applyToFuture || !originalBooking?.groupId)) {
-        let currDateStr = getNextRepeatDate(cleanFormData.date, cleanFormData.repeat);
-        const endDateStr = cleanFormData.repeatForever
-          ? getRepeatLimitDate(cleanFormData.date)
-          : cleanFormData.repeatUntil;
-
-        let safetyCounter = 0;
-        while (currDateStr <= endDateStr && safetyCounter < 100) {
-          if (!matchesRepeatPattern(currDateStr, cleanFormData.repeat)) {
-            currDateStr = getNextRepeatDate(currDateStr, cleanFormData.repeat);
-            safetyCounter++;
-            continue;
-          }
-
-          const conflicts = checkConflict(
-            currDateStr,
-            cleanFormData.startTime,
-            cleanFormData.endTime,
-            null
-          );
-          if (conflicts.length > 0) {
-            const churchWideConflict = conflicts.find(isChurchWideBooking);
-            showToast(
-              churchWideConflict
-                ? `預約失敗：重複日程 ${currDateStr} 有全教會封鎖時段！`
-                : `預約失敗：重複日程 ${currDateStr} 已有衝突！`,
-              'error'
-            );
-            return;
-          }
-
-          newBookingsData.push({
-            ...cleanFormData,
-            date: currDateStr,
-            groupId: currentGroupId,
-            uid: isAdminAuthenticated ? 'admin-password' : 'anonymous',
-            authorName: isAdminAuthenticated ? '管理員' : '訪客',
-            createdAt: serverTimestamp(),
-          });
-          currDateStr = getNextRepeatDate(currDateStr, cleanFormData.repeat);
-          safetyCounter++;
+      const writes = await commitBookingChange(['save', editingId, applyToFuture, cleanForm], async (uid) => {
+        // The service verifies every target and reserves all requested slots in one transaction.
+        // Only a series edit needs the current member list to construct its scope.
+        const originals = editingId && applyToFuture ? await fetchFreshBookings() : bookings;
+        const original = editingId ? originals.find((booking) => booking.id === editingId) : null;
+        if (editingId && (!original || original.ownerUid !== uid)) {
+          throw new Error('這筆預約已移除，或不屬於目前的借用身分。');
         }
-      }
+        let groupId = original?.groupId || null;
+        if (applyToFuture && cleanForm.repeat === 'none') groupId = null;
+        else if (!groupId && cleanForm.repeat !== 'none') groupId = crypto.randomUUID();
 
-      if (editingId) {
-        if (applyToFuture && originalBooking?.groupId) {
-          deletedFutureIds.forEach((id) => batch.delete(doc(db, 'bookings', id)));
+        const data: BookingData = { ...cleanForm, groupId };
+        const changes: BookingWrite[] = [
+          { action: editingId ? 'update' : 'create', id: editingId || crypto.randomUUID(), data },
+        ];
+        if (applyToFuture && original?.groupId) {
+          for (const item of originals) {
+            if (item.ownerUid === uid && item.groupId === original.groupId && item.date >= original.date && item.id !== editingId) {
+              changes.push({ action: 'delete', id: item.id });
+            }
+          }
         }
-        batch.update(doc(db, 'bookings', editingId), {
-          ...cleanFormData,
-          groupId:
-            applyToFuture || !originalBooking?.groupId
-              ? currentGroupId
-              : originalBooking?.groupId || null,
-          uid: isAdminAuthenticated ? 'admin-password' : 'anonymous',
-          authorName: isAdminAuthenticated ? '管理員' : '訪客',
-        });
-      } else {
-        const newDocRef = doc(collection(db, 'bookings'));
-        batch.set(newDocRef, {
-          ...cleanFormData,
-          groupId: currentGroupId || null,
-          uid: isAdminAuthenticated ? 'admin-password' : 'anonymous',
-          authorName: isAdminAuthenticated ? '管理員' : '訪客',
-          createdAt: serverTimestamp(),
-        });
-      }
-
-      newBookingsData.forEach((data) => {
-        const newDocRef = doc(collection(db, 'bookings'));
-        batch.set(newDocRef, data);
+        if (cleanForm.repeat !== 'none' && (!editingId || applyToFuture || !original?.groupId)) {
+          const until = cleanForm.repeatForever ? getRepeatLimitDate(cleanForm.date) : cleanForm.repeatUntil;
+          for (let date = getNextRepeatDate(cleanForm.date, cleanForm.repeat); date <= until; date = getNextRepeatDate(date, cleanForm.repeat)) {
+            if (matchesRepeatPattern(date, cleanForm.repeat)) {
+              changes.push({ action: 'create', id: crypto.randomUUID(), data: { ...data, date } });
+            }
+          }
+        }
+        return changes;
       });
 
-      const notifySaved = () => {
-        const bookingMessage = newBookingsData.length > 0
-          ? `已儲存並建立共 ${newBookingsData.length + 1} 筆預約！`
-          : editingId ? '已更新預約內容' : '新增預約成功！';
-        if (
-          cleanFormData.bookingType === 'standard' &&
-          cleanFormData.venue === MARK_RESTAURANT_VENUE &&
-          originalBooking?.venue !== MARK_RESTAURANT_VENUE
-        ) {
-          openRestaurantChecklist(bookingMessage, returnFocus);
-        } else {
-          showToast(bookingMessage);
-        }
-      };
-      await withWriteTimeout(() => batch.commit(), { onLateSuccess: notifySaved });
-      handleSelectDate(cleanFormData.date);
-      notifySaved();
-
+      const count = writes.filter((write) => write.action !== 'delete').length;
+      const message = count > 1 ? `已儲存並建立共 ${count} 筆預約！` : editingId ? '已更新預約內容' : '新增預約成功！';
+      handleSelectDate(cleanForm.date);
       setIsModalOpen(false);
       setEditingId(null);
       setSeriesConfirmModal({ isOpen: false, action: null, booking: null });
-    } catch (error) {
-      showToast(
-        writeErrorMessage(error, '儲存結果尚待雲端確認，請稍候查看預約日期。', '儲存失敗，請確認網路連線後再試！'),
-        'error'
-      );
-      try {
-        handleFirestoreError(error, editingId ? OperationType.UPDATE : OperationType.CREATE, 'bookings');
-      } catch {
-        // logged
+      if (cleanForm.bookingType === 'standard' && cleanForm.venue === MARK_RESTAURANT_VENUE && currentBooking?.venue !== MARK_RESTAURANT_VENUE) {
+        openRestaurantChecklist(message, returnFocus);
+      } else {
+        showToast(message);
       }
+    } catch (error) {
+      showToast(bookingMutationMessage(error), 'error');
+      void refreshNow();
     } finally {
       submitInFlightRef.current = false;
       setIsSubmitting(false);
@@ -807,6 +567,7 @@ function AppContent() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (editingId && (!currentBooking || !canEditBooking(currentBooking))) return;
     if (!formData.borrower.trim()) {
       showToast('請填寫借用人 / 單位！', 'error');
       return;
@@ -901,13 +662,13 @@ function AppContent() {
   };
 
   // Delete flow
-  const openDeleteConfirmModal = (booking: Booking, applyToFuture: boolean) => {
+  const openDeleteConfirmModal = (booking: Booking, applyToFuture: boolean, staffName?: string) => {
     setSeriesConfirmModal({ isOpen: false, action: null, booking: null });
     setDeleteConfirmModal({
       isOpen: true,
       booking,
       applyToFuture,
-      deleterName: '',
+      staffName,
     });
   };
 
@@ -918,6 +679,7 @@ function AppContent() {
       showToast('找不到要刪除的預約，請重新整理後再試。', 'error');
       return;
     }
+    if (!canEditBooking(originalBooking)) return;
     if (originalBooking.groupId) {
       setSeriesConfirmModal({ isOpen: true, action: 'delete', booking: originalBooking });
       return;
@@ -927,43 +689,34 @@ function AppContent() {
 
   const executeDelete = async () => {
     if (deleteInFlightRef.current) return;
-    const { booking, applyToFuture, deleterName } = deleteConfirmModal;
-    const trimmedName = deleterName.trim();
-    if (!booking || !trimmedName) {
-      showToast('請先輸入刪除者姓名！', 'error');
-      return;
-    }
+    const { booking, applyToFuture, staffName } = deleteConfirmModal;
+    if (!booking) return;
+    const isOwner = canEditBooking(booking);
+    if (!isOwner && (!staffName || applyToFuture)) return;
 
     deleteInFlightRef.current = true;
     try {
       setIsSubmitting(true);
-      if (applyToFuture && booking.groupId) {
-        // Fetch live server list so newly created/synced series records are never missed; chunk safely under 500-op Firestore limit
-        const liveBookings = await fetchFreshBookings();
-        const futureBookings = liveBookings.filter(
-          (b) => b.groupId === booking.groupId && b.date >= booking.date
-        );
-        const batchSize = 450;
-        for (let i = 0; i < futureBookings.length; i += batchSize) {
-          const batch = writeBatch(db);
-          futureBookings.slice(i, i + batchSize).forEach((b) => batch.delete(doc(db, 'bookings', b.id)));
-          await withWriteTimeout(() => batch.commit());
+      await commitBookingChange(['delete', booking.id, applyToFuture, staffName], async (uid) => {
+        const changes: BookingWrite[] = [{ action: 'delete', id: booking.id }];
+        if (applyToFuture && booking.groupId && booking.ownerUid === uid) {
+          const current = await fetchFreshBookings();
+          for (const item of current) {
+            if (item.id !== booking.id && item.ownerUid === uid && item.groupId === booking.groupId && item.date >= booking.date) {
+              changes.push({ action: 'delete', id: item.id });
+            }
+          }
         }
-      } else {
-        await withWriteTimeout(() => deleteDoc(doc(db, 'bookings', booking.id)));
-      }
+        return changes;
+      }, staffName);
       setIsModalOpen(false);
       setEditingId(null);
-      setDeleteConfirmModal({ isOpen: false, booking: null, applyToFuture: false, deleterName: '' });
+      setDeleteConfirmModal({ isOpen: false, booking: null, applyToFuture: false });
       setSeriesConfirmModal({ isOpen: false, action: null, booking: null });
-      showToast(`已刪除預約（刪除者：${trimmedName}）`);
+      showToast('已刪除預約');
     } catch (error) {
-      showToast(writeErrorMessage(error, '刪除結果尚待雲端確認，請稍候查看預約。', '刪除失敗，請稍後再試！'), 'error');
-      try {
-        handleFirestoreError(error, OperationType.DELETE, `bookings/${booking.id}`);
-      } catch {
-        // logged
-      }
+      showToast(bookingMutationMessage(error), 'error');
+      void refreshNow();
     } finally {
       deleteInFlightRef.current = false;
       setIsSubmitting(false);
@@ -1136,7 +889,7 @@ function AppContent() {
             </div>
           </div>
 
-          {/* Right Controls: Refresh + Admin + Segmented Tabs */}
+          {/* Right Controls: Refresh + Segmented Tabs */}
           <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
             <button
               type="button"
@@ -1148,31 +901,6 @@ function AppContent() {
             >
               <RefreshCw size={16} className={isBusySync ? 'animate-spin text-[#B85A1F]' : ''} />
             </button>
-
-            <button
-              type="button"
-              onClick={handleAdminButtonClick}
-              className={`p-2 rounded-xl transition border cursor-pointer ${
-                isAdminAuthenticated
-                  ? 'text-[#C43E3E] bg-[#FDF1F1] border-[#EFC2C2]'
-                  : 'text-[#8A8177] hover:text-[#1E1B18] hover:bg-white border-transparent hover:border-[#E8E1D6]'
-              }`}
-              title={isAdminAuthenticated ? '登出管理模式' : '管理員登入'}
-            >
-              {isAdminAuthenticated ? <LogOut size={16} /> : <LogIn size={16} />}
-            </button>
-
-            {isAdminAuthenticated && (
-              <button
-                type="button"
-                onClick={() => setClearAllOpen(true)}
-                disabled={isClearing}
-                className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold bg-[#FDF1F1] text-[#C43E3E] hover:bg-[#FBE2E2] border border-[#EFC2C2] transition cursor-pointer"
-              >
-                <Trash2 size={13} />
-                清空
-              </button>
-            )}
 
             {/* Primary View Switcher + New Booking CTA (Tablet & Desktop header; Phone uses native bottom bar!) */}
             <div className="hidden sm:flex items-center gap-2">
@@ -1286,6 +1014,7 @@ function AppContent() {
                 isInitialLoading={isInitialLoading}
                 isDataUnavailable={isDataUnavailable}
                 onQuickBook={(venue) => openBookingModal(venue, false, getTodayStr())}
+                canEditBooking={canEditBooking}
                 onEditBooking={(b) => openBookingModal(b, true)}
                 onCopyBooking={handleCopy}
               />
@@ -1317,6 +1046,7 @@ function AppContent() {
                 onSelectDate={handleSelectDate}
                 onContextMenuDate={handleContextMenuDate}
                 onNewBooking={(dateStr) => openBookingModal(undefined, false, dateStr)}
+                canEditBooking={canEditBooking}
                 onEditBooking={(b) => openBookingModal(b, true)}
                 onCopyBooking={handleCopy}
                 onPasteToDate={(dateStr) => void handlePaste(dateStr)}
@@ -1430,7 +1160,7 @@ function AppContent() {
 
       {/* Modals */}
       <BookingModal
-        isOpen={isModalOpen}
+        isOpen={isModalOpen && !readOnlyBooking}
         editingId={editingId}
         formData={formData}
         bookings={bookings}
@@ -1471,28 +1201,23 @@ function AppContent() {
       <DeleteConfirmModal
         isOpen={deleteConfirmModal.isOpen}
         applyToFuture={deleteConfirmModal.applyToFuture}
-        deleterName={deleteConfirmModal.deleterName}
+        staffName={deleteConfirmModal.staffName}
+        booking={deleteConfirmModal.booking}
         isSubmitting={isSubmitting}
-        onChangeName={(name) => setDeleteConfirmModal((prev) => ({ ...prev, deleterName: name }))}
         onClose={() =>
-          setDeleteConfirmModal({ isOpen: false, booking: null, applyToFuture: false, deleterName: '' })
+          setDeleteConfirmModal({ isOpen: false, booking: null, applyToFuture: false })
         }
         onConfirm={() => void executeDelete()}
       />
 
-      <AdminLoginModal
-        isOpen={adminLoginOpen}
-        onClose={() => setAdminLoginOpen(false)}
-        onVerify={verifyAdminPassword}
-      />
-
-      <ClearAllConfirmModal
-        isOpen={clearAllOpen}
-        isClearing={isClearing}
-        bookingCount={bookings.length}
-        onClose={() => setClearAllOpen(false)}
-        onConfirm={() => void executeClearAllBookings()}
-      />
+      {readOnlyBooking && !deleteConfirmModal.isOpen && (
+        <BookingDetails
+          booking={readOnlyBooking}
+          onClose={() => setIsModalOpen(false)}
+          onViewRestaurantChecklist={(trigger) => openRestaurantChecklist('', trigger)}
+          onStaffDelete={(staffName) => openDeleteConfirmModal(readOnlyBooking, false, staffName)}
+        />
+      )}
 
       {restaurantChecklist && (
         <MarkRestaurantChecklist

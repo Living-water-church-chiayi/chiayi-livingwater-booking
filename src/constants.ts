@@ -199,8 +199,6 @@ export const MONTH_NAMES = [
 
 export const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
 
-export const ADMIN_PASSWORD = '04852591';
-export const ADMIN_SESSION_KEY = 'venue-admin-authenticated';
 export const BOOKINGS_CACHE_KEY = 'chiayi-livingwater-bookings-cache-v2';
 
 export const MIN_BOOKING_TIME = '05:00';

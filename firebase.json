@@ -1,0 +1,18 @@
+{
+  "functions": {
+    "source": "functions",
+    "ignore": ["node_modules", "tests", "firebase-debug.log", "*.local"]
+  },
+  "firestore": [
+    {
+      "database": "ai-studio-43d1f7d2-f91c-44a7-9416-5d9dd7bb4077",
+      "rules": "firestore.rules"
+    }
+  ],
+  "emulators": {
+    "auth": { "port": 9099 },
+    "firestore": { "port": 8086 },
+    "functions": { "port": 5001 },
+    "ui": { "enabled": false }
+  }
+}

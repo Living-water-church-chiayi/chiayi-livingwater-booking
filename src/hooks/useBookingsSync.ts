@@ -74,6 +74,7 @@ function snapshotToBookings(snapshot: QuerySnapshot): Booking[] {
       borrower: String(raw.borrower || ''),
       purpose: String(raw.purpose || ''),
       uid: String(raw.uid || 'anonymous'),
+      ownerUid: typeof raw.ownerUid === 'string' ? raw.ownerUid : undefined,
       authorName: raw.authorName,
       createdAt: raw.createdAt,
       groupId: raw.groupId ?? null,
