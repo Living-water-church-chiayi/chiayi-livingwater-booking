@@ -36,6 +36,7 @@ import {
   DeleteConfirmModal,
   SeriesConfirmModal,
 } from './components/Dialogs';
+import MarkRestaurantChecklist from './components/MarkRestaurantChecklist';
 import MonthCalendar from './components/MonthCalendar';
 import VenueDashboard from './components/VenueDashboard';
 import {
@@ -44,6 +45,7 @@ import {
   CHURCH_WIDE_TYPE_DEFAULT_PURPOSE,
   CHURCH_WIDE_VENUE,
   LATEST_START_TIME,
+  MARK_RESTAURANT_VENUE,
   MAX_BOOKING_TIME,
   MIN_BOOKING_TIME,
   VENUES,
@@ -222,6 +224,12 @@ function AppContent() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isClearing, setIsClearing] = useState(false);
+  const [restaurantChecklist, setRestaurantChecklist] = useState<{
+    bookingMessage: string;
+    returnFocus: Element | null;
+  } | null>(null);
+  const bookingTriggerRef = useRef<Element | null>(null);
+  const mainRef = useRef<HTMLElement>(null);
 
   const [seriesConfirmModal, setSeriesConfirmModal] = useState<{
     isOpen: boolean;
@@ -264,6 +272,15 @@ function AppContent() {
     );
   }, []);
 
+  const openRestaurantChecklist = useCallback((bookingMessage: string, returnFocus: Element | null) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToast((prev) => (prev.show ? { ...prev, show: false } : prev));
+    setRestaurantChecklist({ bookingMessage, returnFocus });
+  }, []);
+
   useEffect(() => {
     return () => {
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
@@ -273,6 +290,7 @@ function AppContent() {
   // Lock background scrolling when any modal is open
   const anyModalOpen =
     isModalOpen ||
+    restaurantChecklist !== null ||
     seriesConfirmModal.isOpen ||
     deleteConfirmModal.isOpen ||
     adminLoginOpen ||
@@ -414,6 +432,7 @@ function AppContent() {
 
   const openBookingModal = useCallback(
     (venueOrBooking?: string | Booking, isEditing = false, specificDate: string | null = null) => {
+      bookingTriggerRef.current = document.activeElement;
       if (specificDate) setSelectedDateStr(specificDate);
 
       if (isEditing && typeof venueOrBooking === 'object') {
@@ -599,13 +618,15 @@ function AppContent() {
         return;
       }
 
+      const returnFocus = document.activeElement;
+      const bookingType = getBookingType(clipboardBooking);
       pasteInFlightRef.current = true;
       try {
         const liveBookings = await fetchFreshBookings();
         const conflicts = getConflictingBookings(
           liveBookings,
           {
-            bookingType: getBookingType(clipboardBooking),
+            bookingType,
             venue: clipboardBooking.venue,
             date: dateStr,
             startTime: clipboardBooking.startTime,
@@ -639,7 +660,12 @@ function AppContent() {
             createdAt: serverTimestamp(),
           })
         );
-        showToast(`已貼上預約至 ${dateStr}`);
+        const bookingMessage = `已貼上預約至 ${dateStr}`;
+        if (bookingType === 'standard' && data.venue === MARK_RESTAURANT_VENUE) {
+          openRestaurantChecklist(bookingMessage, returnFocus);
+        } else {
+          showToast(bookingMessage);
+        }
       } catch (error) {
         const isTimeout = error instanceof Error && error.message === 'WRITE_TIMEOUT';
         showToast(isTimeout ? '網路訊號不穩，貼上逾時，請再試一次！' : '貼上失敗，請確認網路後再試！', 'error');
@@ -652,12 +678,13 @@ function AppContent() {
         pasteInFlightRef.current = false;
       }
     },
-    [clipboardBooking, fetchFreshBookings, isAdminAuthenticated, showToast]
+    [clipboardBooking, fetchFreshBookings, isAdminAuthenticated, openRestaurantChecklist, showToast]
   );
 
   // Submit & Repeat Write
   const executeSubmit = async (applyToFuture: boolean) => {
     if (submitInFlightRef.current) return;
+    const returnFocus = bookingTriggerRef.current;
     submitInFlightRef.current = true;
     try {
       setIsSubmitting(true);
@@ -816,10 +843,17 @@ function AppContent() {
 
       await withWriteTimeout(batch.commit());
 
-      if (newBookingsData.length > 0) {
-        showToast(`已儲存並建立共 ${newBookingsData.length + 1} 筆預約！`);
+      const bookingMessage = newBookingsData.length > 0
+        ? `已儲存並建立共 ${newBookingsData.length + 1} 筆預約！`
+        : editingId ? '已更新預約內容' : '新增預約成功！';
+      if (
+        cleanFormData.bookingType === 'standard' &&
+        cleanFormData.venue === MARK_RESTAURANT_VENUE &&
+        originalBooking?.venue !== MARK_RESTAURANT_VENUE
+      ) {
+        openRestaurantChecklist(bookingMessage, returnFocus);
       } else {
-        showToast(editingId ? '已更新預約內容' : '新增預約成功！');
+        showToast(bookingMessage);
       }
 
       setIsModalOpen(false);
@@ -1264,7 +1298,7 @@ function AppContent() {
       </header>
 
       {/* Main Content */}
-      <main className="max-w-6xl mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-4">
+      <main ref={mainRef} tabIndex={-1} className="max-w-6xl mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-4">
         {/* Offline / Reconnect Recovery Banner (replaces blank screen traps!) */}
         {syncStatus === 'error' && (
           <div className="rounded-2xl border border-[#F0CFAF] bg-[#FFF6EB] px-4 py-3 flex items-center justify-between gap-3">
@@ -1525,6 +1559,22 @@ function AppContent() {
         onClose={() => setClearAllOpen(false)}
         onConfirm={() => void executeClearAllBookings()}
       />
+
+      {restaurantChecklist && (
+        <MarkRestaurantChecklist
+          bookingMessage={restaurantChecklist.bookingMessage}
+          onClose={() => {
+            const { returnFocus } = restaurantChecklist;
+            setRestaurantChecklist(null);
+            if (returnFocus instanceof HTMLElement && returnFocus.isConnected && returnFocus !== document.body) {
+              returnFocus.focus({ preventScroll: true });
+            }
+            if (document.activeElement === document.body) {
+              mainRef.current?.focus({ preventScroll: true });
+            }
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -1,13 +1,14 @@
 import type { BookingType, RepeatType } from './types';
 
 export const PINNED_TOP_VENUES = ['2F主堂', '飛鷹堂'] as const;
+export const MARK_RESTAURANT_VENUE = '馬可餐廳';
 
 // Default order reflects real Firestore booking popularity, with 2F主堂 (#1) and 飛鷹堂 (#2) always pinned first
 export const VENUES = [
   '2F主堂',
   '飛鷹堂',
   '副堂',
-  '馬可餐廳',
+  MARK_RESTAURANT_VENUE,
   '4F',
   '3F大空間',
   '3F幼幼班',
@@ -43,7 +44,7 @@ export const VENUE_STYLES: Record<string, VenueStyle> = {
     chip: 'bg-[#E9F0E1] text-[#3F5726]',
     bar: 'bg-[#5E7E3A]',
   },
-  '馬可餐廳': {
+  [MARK_RESTAURANT_VENUE]: {
     card: 'bg-[#EEF7F3] border-[#BFE0D2] text-[#1F5E48] hover:bg-[#E2F2EB] hover:border-[#9ECDB9]',
     pillActive: 'bg-[#E7F5EE] text-[#1F5E48] border-[#ADD5C4]',
     dot: 'bg-[#2B7A62]',
