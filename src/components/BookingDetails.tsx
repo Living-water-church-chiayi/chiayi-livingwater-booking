@@ -1,6 +1,6 @@
 import { useId, useRef, useState } from 'react';
 import { ClipboardList, ChevronDown, Trash2 } from 'lucide-react';
-import staffNames from '../../functions/staff-names.json';
+import staffNames from '../../firebase-functions/staff-names.json';
 import { MARK_RESTAURANT_VENUE } from '../constants';
 import type { Booking } from '../types';
 import { formatDateShort, getBookingType, getBookingVenueLabel, isChurchWideBooking, isChurchWideBookingType } from '../utils/bookingUtils';

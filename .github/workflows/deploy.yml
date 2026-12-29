@@ -34,7 +34,7 @@ jobs:
       - name: Run regression tests
         run: npm test
       - name: Install booking function dependencies
-        run: npm ci --prefix functions
+        run: npm ci --prefix firebase-functions
       - name: Set up Java for the Firestore emulator
         uses: actions/setup-java@v5
         with:
@@ -46,7 +46,7 @@ jobs:
         run: >
           npx --yes firebase-tools@15.37.0 emulators:exec
           --only auth,firestore,functions --project demo-booking-functions
-          'npm --prefix functions test && node --test tests/firebase-boundary.integration.mjs'
+          'npm --prefix firebase-functions test && node --test tests/firebase-boundary.integration.mjs'
       - name: Build
         run: npm run build
       - name: Upload artifact

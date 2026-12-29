@@ -157,18 +157,22 @@ npm test
 
 ## 部署與維護
 
+LINE 群組使用 [Cloudflare Pages 預約網站](https://chiayi-livingwater-booking.pages.dev/)，另有 [GitHub Pages 預約網站](https://living-water-church-chiayi.github.io/chiayi-livingwater-booking/)。兩站共用 Firebase，從 `main` 分別部署。發佈後請確認同一筆提交的 Cloudflare Pages 和 GitHub Pages 檢查都成功，並核對兩站的 `version.json` 和首頁載入的程式檔。
+
+Firebase 函式放在 `firebase-functions/`。請保留專案根目錄的 `functions/` 路徑給 Cloudflare Pages，以免它把 Firebase 後端當成 Pages Functions 建置。
+
 - 推送到 `main` 後，GitHub Actions 會執行 `npm ci`、型別檢查、測試和建置，全部通過才會更新 GitHub Pages。可在儲存庫 Actions 頁的「Deploy to GitHub Pages」查看結果。
 - 預約由 Firebase callable `mutateBookings` 寫入。它在同一筆 Firestore 交易中核對身分、鎖定受影響的日期、檢查場地時段並寫入結果。相同請求重送會使用原交易結果。前端仍能公開讀取月曆。
 - 部署後端需使用具備此 Firebase 專案部署權限的帳號。啟用 Firebase Authentication 的匿名登入，保留長期使用的匿名帳號，再部署函式及 `firebase.json` 指定的具名資料庫規則。正式前端應在後端與規則就緒後才發佈。
-- 同工名單在 `functions/staff-names.json`，前後端共用。修改名單需同時發佈函式及網站。還原網站時應選用支援目前後端協定的版本。
+- 同工名單在 `firebase-functions/staff-names.json`，前後端共用。修改名單需同時發佈函式及網站。還原網站時應選用支援目前後端協定的版本。
 - 更新 Firebase 時可檢查 Firestore 的 Node.js 相依套件 `@grpc/grpc-js`。目前透過 `package.json` 的 `overrides` 指定修補版本，升級後可用 `npm audit` 驗證。
 
 本機可在 Node.js 22 以上、Java 21 以上執行完整的 Firebase 測試，資料只寫到本機模擬器。
 
 ```bash
 npm ci
-npm ci --prefix functions
-npx --yes firebase-tools@15.37.0 emulators:exec --only auth,firestore,functions --project demo-booking-functions 'npm --prefix functions test && node --test tests/firebase-boundary.integration.mjs'
+npm ci --prefix firebase-functions
+npx --yes firebase-tools@15.37.0 emulators:exec --only auth,firestore,functions --project demo-booking-functions 'npm --prefix firebase-functions test && node --test tests/firebase-boundary.integration.mjs'
 ```
 
 若要操作本機介面，可將 `emulators:exec` 改用 `emulators:start`，並在另一個終端機執行 `VITE_BOOKING_EMULATORS=true npm run dev`。
