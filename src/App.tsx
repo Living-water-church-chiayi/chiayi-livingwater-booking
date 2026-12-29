@@ -36,6 +36,7 @@ import {
 } from './constants';
 import { BookingDetails } from './components/BookingDetails';
 import { useBookingIdentity } from './hooks/useBookingIdentity';
+import { useBookingUpdate } from './hooks/useBookingUpdate';
 import { useBookingsSync } from './hooks/useBookingsSync';
 import type {
   Booking,
@@ -79,6 +80,7 @@ function AppContent() {
   const { bookings, syncStatus, lastSyncedAt, hasHydratedCache, refreshNow, fetchFreshBookings } = useBookingsSync();
 
   const identity = useBookingIdentity();
+  const updateUrl = useBookingUpdate();
   const canEditBooking = useCallback(
     (booking: Booking) => Boolean(identity.user?.uid && identity.user.uid === booking.ownerUid),
     [identity.user?.uid]
@@ -951,6 +953,24 @@ function AppContent() {
             </div>
           </div>
         </div>
+        {updateUrl && !anyModalOpen && !isSubmitting && (
+          <motion.div
+            initial={{ opacity: 0, y: -4 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.18 }}
+            className="border-y border-[#F0CFAF] bg-[#FFF6EB] text-[#8E4716]"
+          >
+            <div className="max-w-6xl mx-auto px-3 sm:px-6 py-1 flex items-center justify-between gap-3 text-sm">
+              <span role="status" aria-live="polite" className="min-w-0">預約系統已更新，請重新載入後再預約。</span>
+              <a
+                href={updateUrl}
+                className="inline-flex items-center shrink-0 min-h-11 px-3 font-semibold underline underline-offset-4 rounded-lg cursor-pointer hover:bg-[#FBE8D2] focus-visible:outline-2 focus-visible:outline-current"
+              >
+                重新載入
+              </a>
+            </div>
+          </motion.div>
+        )}
       </header>
 
       {/* Main Content */}

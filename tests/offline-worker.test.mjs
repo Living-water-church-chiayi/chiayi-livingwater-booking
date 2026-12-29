@@ -12,7 +12,7 @@ const build = {
 const source = (await readFile(new URL('../public/sw.js', import.meta.url), 'utf8'))
   .replace('/* precache manifest */ null', () => JSON.stringify(build));
 
-function worker({ failInstall = false } = {}) {
+function worker({ failInstall = false, fetch = async () => { throw new Error('offline'); } } = {}) {
   const listeners = new Map();
   const cacheNames = new Set(['chiayi-livingwater-pwa-v1', 'chiayi-livingwater-booking:older', 'other-app']);
   const files = new Set();
@@ -37,7 +37,7 @@ function worker({ failInstall = false } = {}) {
       keys: async () => [...cacheNames],
       delete: async (name) => cacheNames.delete(name),
     },
-    fetch: async () => { throw new Error('offline'); },
+    fetch,
   });
   function dispatch(type, request) {
     let result;
@@ -47,6 +47,21 @@ function worker({ failInstall = false } = {}) {
   }
   return { dispatch, cacheNames, files, isReady: () => installReady };
 }
+
+test('a cached direct-write page is replaced by the installed app, while newer booking clients still load', async () => {
+  const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
+  const request = { method: 'GET', mode: 'navigate', url: scope + '?launch=1' };
+  const modes = [];
+  let networkPage = '<script type="module" src="./assets/legacy.js"></script>';
+  const sw = worker({ fetch: async (_, options) => {
+    modes.push(options.cache);
+    return new Response(networkPage);
+  } });
+  assert.equal(await (await sw.dispatch('fetch', request)).text(), build.html);
+  networkPage = html;
+  assert.equal(await (await sw.dispatch('fetch', request)).text(), html);
+  assert.deepEqual(modes, ['no-cache', 'no-cache']);
+});
 
 test('a first install includes this release’s application, styles and photos for offline reload', async () => {
   const sw = worker();

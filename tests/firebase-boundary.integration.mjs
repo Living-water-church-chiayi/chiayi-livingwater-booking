@@ -27,6 +27,28 @@ async function newBorrower() {
   return { idToken, localId };
 }
 
+test('Dec 31 10:00–13:00 works through the callable where the legacy direct write was rejected', async () => {
+  const data = {
+    bookingType: 'standard', venue: '馬可餐廳', date: '2099-12-31', startTime: '10:00', endTime: '13:00',
+    borrower: '測試小組', purpose: '聚會', repeat: 'none', repeatUntil: '2099-12-31', repeatForever: false, groupId: null,
+  };
+  const id = randomUUID();
+  const collection = docs + 'bookings';
+  const fields = Object.fromEntries(Object.entries({ ...data, uid: 'anonymous' }).map(([key, value]) =>
+    [key, value === null ? { nullValue: null } : typeof value === 'boolean' ? { booleanValue: value } : { stringValue: value }]));
+  const direct = await post(collection + '?documentId=' + id, { fields });
+  assert.equal(direct.status, 403);
+  assert.equal((await direct.json()).error.status, 'PERMISSION_DENIED');
+
+  const { idToken } = await newBorrower();
+  const request = { data: { requestId: randomUUID(), writes: [{ action: 'create', id, data }] } };
+  assert.equal((await post(callUrl, request, idToken)).status, 200);
+  const saved = (await (await fetch(collection + '/' + id)).json()).fields;
+  for (const key of ['date', 'venue', 'startTime', 'endTime']) assert.equal(saved[key].stringValue, data[key]);
+  const remove = { data: { requestId: randomUUID(), writes: [{ action: 'delete', id }] } };
+  assert.equal((await post(callUrl, remove, idToken)).status, 200);
+});
+
 test('two anonymous sessions use the callable, while direct database changes are denied', async () => {
   const [a, b] = await Promise.all([newBorrower(), newBorrower()]);
   assert.notEqual(a.localId, b.localId);

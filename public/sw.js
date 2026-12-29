@@ -35,6 +35,21 @@ function offlinePage() {
   return new Response(BUILD.html, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
 }
 
+async function loadCalendar(request) {
+  try {
+    // An old HTML shell can still load the client that wrote directly to Firestore.
+    // Revalidate it even if the browser considers the cached response fresh.
+    const response = await fetch(request, { cache: 'no-cache' });
+    if (response.status >= 500) return offlinePage();
+    if (response.ok && !(await response.clone().text()).includes('name="booking-api"')) {
+      return offlinePage();
+    }
+    return response;
+  } catch {
+    return offlinePage();
+  }
+}
+
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET' || !request.url.startsWith(scope)) return;
@@ -42,9 +57,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   const file = url.pathname.slice(new URL(scope).pathname.length);
   if (request.mode === 'navigate' && (!file || file === 'index.html')) {
-    event.respondWith(
-      fetch(request).then((response) => response.status >= 500 ? offlinePage() : response, offlinePage)
-    );
+    event.respondWith(loadCalendar(request));
     return;
   }
 

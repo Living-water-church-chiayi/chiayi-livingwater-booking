@@ -17,12 +17,15 @@ if (import.meta.env.PROD && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     const swUrl = `${import.meta.env.BASE_URL}sw.js`;
     navigator.serviceWorker
-      .register(swUrl)
+      .register(swUrl, { updateViaCache: 'none' })
       .then((registration) => {
+        const update = () => registration.update().catch(() => undefined);
         document.addEventListener('visibilitychange', () => {
-          if (document.visibilityState === 'visible') {
-            registration.update().catch(() => undefined);
-          }
+          if (document.visibilityState === 'visible') void update();
+        });
+        window.addEventListener('online', update);
+        window.addEventListener('pageshow', (event) => {
+          if (event.persisted) void update();
         });
       })
       .catch((error) => {
